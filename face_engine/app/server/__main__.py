@@ -44,6 +44,7 @@ OPTION_DEFAULTS = {
     "unknown_threshold": 0.28,
     "remember_unknowns": True,
     "unknown_keep_days": 14,
+    "unknown_merge_threshold": 0.5,
     "learning": True,
     "save_snapshots": False,
     "log_level": "info",
@@ -70,7 +71,8 @@ def engine_config(opts: dict) -> dict:
     cfg["processing"]["process_fps"] = float(opts["process_fps"])
     cfg["recognition"].update(known_threshold=float(opts["known_threshold"]),
                               unknown_threshold=float(opts["unknown_threshold"]))
-    cfg["unknowns"].update(enabled=bool(opts["remember_unknowns"]), keep_days=float(opts["unknown_keep_days"]))
+    cfg["unknowns"].update(enabled=bool(opts["remember_unknowns"]), keep_days=float(opts["unknown_keep_days"]),
+                           merge_threshold=float(opts["unknown_merge_threshold"]))
     cfg["learning"]["enabled"] = bool(opts["learning"])
     cfg["events"].update(log_file=str(DATA / "events.jsonl"), save_snapshots=bool(opts["save_snapshots"]))
     cfg["storage"]["dir"] = str(DATA)

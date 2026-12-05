@@ -17,6 +17,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import BridgeAuthError, BridgeError, FaceBridgeApi
 from .const import DOMAIN
+from .views import register_views
 from .hub import FaceEngineHub, stream_id_for
 
 try:  # Home Assistant 2026.x: схемы на probatio
@@ -55,6 +56,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 raise HomeAssistantError(f"Дополнение Face Engine не ответило: {err}") from err
 
     hass.services.async_register(DOMAIN, SERVICE_ANALYZE, analyze, schema=ANALYZE_SCHEMA)
+    register_views(hass)
     return True
 
 

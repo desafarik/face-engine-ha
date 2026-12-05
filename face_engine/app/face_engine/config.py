@@ -46,7 +46,7 @@ DEFAULTS: dict[str, Any] = {
         "max_per_person": 30,
         "interval": 2.0,
     },
-    "unknowns": {"enabled": True, "keep_days": 14, "max_embeddings": 10},
+    "unknowns": {"enabled": True, "keep_days": 14, "max_embeddings": 10, "merge_threshold": 0.5},
     "events": {
         "cooldown": 60,
         "log_file": "data/events.jsonl",

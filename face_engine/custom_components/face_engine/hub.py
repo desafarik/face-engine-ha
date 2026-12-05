@@ -24,6 +24,7 @@ from .api import BridgeError, FaceBridgeApi
 from .const import (
     CONF_CAMERA,
     CONF_VIDEO_MODE,
+    CONF_ZONES,
     DOMAIN,
     EVENT_FACE,
     SERVER_CAMERA_PREFIX,
@@ -95,6 +96,10 @@ class FaceEngineHub:
 
     # ---------- потоки, нужные правилам ----------
 
+    def stream_label(self, sid: str) -> str:
+        """Понятное имя камеры потока (имя камеры Home Assistant может появиться позже запуска)."""
+        return self._label(self.streams[sid].camera)
+
     def _label(self, camera: str) -> str:
         if camera.startswith(SERVER_CAMERA_PREFIX):
             return camera[len(SERVER_CAMERA_PREFIX):]
@@ -118,7 +123,17 @@ class FaceEngineHub:
             info.rules.append(sub_id)
         return streams
 
+    def zone(self, sid: str) -> list[float] | None:
+        """Зона анализа камеры из настроек интеграции (доли кадра: лево, верх, право, низ)."""
+        return self.entry.options.get(CONF_ZONES, {}).get(sid)
+
     async def _resolve(self, info: StreamInfo) -> dict | None:
+        spec = await self._resolve_source(info)
+        if spec is not None:
+            spec["zone"] = self.zone(info.id)
+        return spec
+
+    async def _resolve_source(self, info: StreamInfo) -> dict | None:
         """Как дополнение будет получать видео. None — камера Home Assistant ещё не загрузилась."""
         cam = info.camera
         if cam.startswith(SERVER_CAMERA_PREFIX):
@@ -302,6 +317,7 @@ class FaceEngineHub:
                 "similarity": ev.get("similarity"),
                 "camera": info.camera if info else ev.get("camera"),
                 "camera_name": info.label if info else ev.get("camera"),
+                "night": bool(ev.get("night")),
             })
             return
         self._notify()
@@ -352,7 +368,8 @@ class FaceEngineHub:
         entry_id = self.entry.entry_id
         keep_entities = {f"{entry_id}_{sid}_{kind}" for sid in self.streams for kind in ("camera", "people")}
         keep_entities.add(f"{entry_id}_remember_unknowns")
-        keep_entities |= {f"{entry_id}_persons", f"{entry_id}_motion_only", f"{entry_id}_delete_unknowns"}
+        keep_entities |= {f"{entry_id}_persons", f"{entry_id}_motion_only", f"{entry_id}_delete_unknowns",
+                         f"{entry_id}_merge_unknowns"}
         keep_entities |= {f"{entry_id}_seen_{pid}" for pid, p in self.persons.items() if not p.get("is_unknown")}
         keep_entities |= {f"{entry_id}_person_{pid}" for pid in self.persons}
         keep_entities |= {sub_id for sub_id, sub in self.entry.subentries.items() if sub.subentry_type == SUBENTRY_RULE}

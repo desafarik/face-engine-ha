@@ -91,8 +91,9 @@ class FaceAnalyzer:
             faces.append(Face(bbox=d[:4].copy(), score=float(d[4]), kps=k, yaw=yaw, roll=roll))
         return faces
 
-    def assess(self, frame: np.ndarray, face: Face) -> Face:
-        """Выровнять лицо и проверить, годится ли оно для сравнения."""
+    def assess(self, frame: np.ndarray, face: Face, quality: dict | None = None) -> Face:
+        """Выровнять лицо и проверить, годится ли оно для сравнения. quality — свои пороги вместо общих
+        (например, ночью, когда картинка с ИК-подсветкой мягче)."""
         face.crop = norm_crop(frame, face.kps, self.embedder.size)
         gray = cv2.cvtColor(face.crop, cv2.COLOR_BGR2GRAY)
         face.blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -102,7 +103,7 @@ class FaceAnalyzer:
         blur_q = min(1.0, face.blur / 100.0)
         face.quality = face.score * size_q * pose_q * (0.5 + 0.5 * blur_q)
 
-        q = self.q
+        q = quality or self.q
         if face.width < q["min_face_size"]:
             face.reason = "мелкое"
         elif face.score < q["min_det_score"]:
@@ -128,9 +129,9 @@ class FaceAnalyzer:
         for f, v in zip(todo, vecs):
             f.embedding = v
 
-    def analyze(self, frame: np.ndarray, only_usable: bool = True) -> list[Face]:
+    def analyze(self, frame: np.ndarray, only_usable: bool = True, quality: dict | None = None) -> list[Face]:
         faces = self.detect(frame)
         for f in faces:
-            self.assess(frame, f)
+            self.assess(frame, f, quality)
         self.embed([f for f in faces if f.usable or not only_usable])
         return faces

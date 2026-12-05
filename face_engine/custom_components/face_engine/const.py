@@ -8,6 +8,7 @@ CONF_CAMERA = "camera"
 CONF_PERSONS = "persons"
 CONF_DELAY_OFF = "delay_off"
 CONF_VIDEO_MODE = "video_mode"
+CONF_ZONES = "zones"  # в настройках интеграции: {id потока: [лево, верх, право, низ]} в долях кадра
 
 # Особые значения в списке людей правила.
 ANY_KNOWN = "any_known"

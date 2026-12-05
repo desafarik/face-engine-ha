@@ -50,6 +50,14 @@ class RecognitionCamera(Camera):
     def available(self) -> bool:
         return self.hub.connected
 
+    @property
+    def extra_state_attributes(self) -> dict:
+        status = self.hub.stream_status.get(self._stream, {})
+        return {
+            "night": bool(status.get("night")),  # картинка чёрно-белая — камера на ИК-подсветке
+            "analysis_zone": self.hub.zone(self._stream),
+        }
+
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         try:
             return await self.hub.api.snapshot(self._stream)

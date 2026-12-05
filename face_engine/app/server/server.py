@@ -38,7 +38,7 @@ from aiohttp import WSMsgType, web
 from face_engine.events import FaceEvent
 
 from . import __version__
-from .service import FaceService
+from .service import FaceService, parse_zone
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,11 @@ class Hub:
     def _presence_key(items: list[dict]) -> list:
         return sorted((p["person_id"], p["name"], p["is_unknown"]) for p in items)
 
+    @staticmethod
+    def _status_key(status: dict[str, dict]) -> dict:
+        """Что в состоянии камер стоит сообщать сразу: связь, ночной режим, зона."""
+        return {k: (v["connected"], v["night"], v["zone"]) for k, v in status.items()}
+
     async def _watch_presence(self) -> None:
         """4 раза в секунду: кто появился или пропал из кадра, какие камеры на связи."""
         while True:
@@ -109,7 +114,7 @@ class Hub:
                         await self.broadcast({"type": "presence", "stream": sid, "present": items})
                 self._presence = presence
                 status = self.service.streams_status()
-                if {k: v["connected"] for k, v in status.items()} != {k: v["connected"] for k, v in self._status.items()}:
+                if self._status_key(status) != self._status_key(self._status):
                     await self.broadcast({"type": "streams", "streams": status})
                 self._status = status
             except Exception:
@@ -121,8 +126,10 @@ class Hub:
 
     async def _watch_db(self) -> None:
         """Раз в 2 секунды: изменился ли список людей (новый незнакомец, новые ракурсы, переименование).
-        Раз в минуту — ещё и «когда видели», если изменилось."""
+        Раз в минуту — ещё и «когда видели», если изменилось. Раз в час — удалить старых незнакомцев,
+        раз в сутки (и через 10 минут после запуска) — склеить незнакомцев-дублей."""
         last_purge = last_sent = time.time()
+        next_merge = time.time() + 600
         while True:
             await asyncio.sleep(2)
             try:
@@ -130,6 +137,9 @@ class Hub:
                 if time.time() - last_purge > 3600:
                     await asyncio.to_thread(self.service.purge)
                     last_purge = time.time()
+                if time.time() >= next_merge:
+                    next_merge = time.time() + 86400
+                    await asyncio.to_thread(self.service.merge_duplicate_unknowns)
                 persons = self.service.persons(with_photo=False)
                 changed = self._persons_key(persons) != self._persons_key(self._persons)
                 seen_changed = [p["last_seen"] for p in persons] != [p["last_seen"] for p in self._persons]
@@ -204,6 +214,10 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
         count = await asyncio.to_thread(service.delete_unknowns)
         return web.json_response({"deleted": count})
 
+    async def merge_unknowns(_request):
+        merged = await asyncio.to_thread(service.merge_duplicate_unknowns)
+        return web.json_response({"merged": merged})
+
     async def wake(request):
         try:
             body = await request.json() if request.can_read_body else {}
@@ -261,6 +275,17 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
         jpg = await asyncio.to_thread(lambda: _jpeg(stream.pipeline.render()))
         return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+    async def zone_preview(request):
+        """Кадр с сеткой через 10 % и зоной ?zone=лево,верх,право,низ (доли 0–1); без zone — текущая зона."""
+        stream = _stream(request)
+        raw = request.query.get("zone")
+        try:
+            zone = parse_zone([float(v) for v in raw.split(",")]) if raw else stream.pipeline.zone
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        jpg = await asyncio.to_thread(lambda: _jpeg(stream.pipeline.zone_preview(zone)))
+        return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     async def mjpeg(request):
         stream = _stream(request)
         resp = web.StreamResponse(headers={
@@ -298,6 +323,7 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_get("/api/persons", persons)
     app.router.add_post("/api/persons", add_person)
     app.router.add_post("/api/persons/delete_unknowns", delete_unknowns)
+    app.router.add_post("/api/persons/merge_unknowns", merge_unknowns)
     app.router.add_get(r"/api/persons/{pid:\d+}/photo.jpg", person_photo)
     app.router.add_post(r"/api/persons/{pid:\d+}/rename", rename_person)
     app.router.add_delete(r"/api/persons/{pid:\d+}", delete_person)
@@ -309,6 +335,7 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_post("/api/streams/{id}/frame", frame)
     app.router.add_post("/api/streams/{id}/wake", wake)
     app.router.add_get("/api/streams/{id}/snapshot.jpg", snapshot)
+    app.router.add_get("/api/streams/{id}/zone.jpg", zone_preview)
     app.router.add_get("/api/streams/{id}/mjpeg", mjpeg)
     app.router.add_get("/api/ws", websocket)
 

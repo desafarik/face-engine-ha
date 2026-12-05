@@ -86,6 +86,66 @@ MOTION_MIN_AREA = 0.004   # доля изменившихся точек кад�
 MOTION_HOLD = 4.0         # с: столько анализировать после последнего движения
 FACE_HOLD = 5.0           # с: столько анализировать после последнего найденного лица (человек стоит неподвижно)
 
+NIGHT_COLOR_SHARE = 0.01  # доля «цветных» точек, ниже которой кадр считается чёрно-белым (ИК-подсветка)
+NIGHT_SWITCH_AFTER = 10.0 # с: столько кадр должен оставаться ч/б (или цветным), чтобы переключить режим
+NIGHT_BLUR_FACTOR = 0.6   # ночью порог резкости мягче: картинка с ИК-подсветкой всегда менее чёткая
+
+
+def color_level(frame: np.ndarray) -> float:
+    """Доля заметно цветных точек кадра. Ровный оттенок всей картинки (у некоторых камер ИК-кадр
+    розоватый или зеленоватый) вычитается, поэтому у ч/б картинки результат около нуля даже с оттенком,
+    а у дневной — заметно больше, даже если в кадре в основном серые стены."""
+    small = cv2.resize(frame, (96, 54), interpolation=cv2.INTER_AREA).astype(np.float32)
+    b, g, r = small[..., 0], small[..., 1], small[..., 2]
+    bg, gr = b - g, g - r
+    chroma = np.abs(bg - np.median(bg)) + np.abs(gr - np.median(gr))
+    # Пересвеченные и совсем тёмные точки не учитываем: там оттенок искажается и даёт ложный «цвет».
+    valid = (small.max(axis=2) < 240) & (small.min(axis=2) > 15)
+    if valid.mean() < 0.05:
+        return 0.0
+    return float((chroma[valid] > 20).mean())
+
+
+class NightDetector:
+    """Ночь = камера перешла на ИК-подсветку и картинка стала чёрно-белой. С задержкой, чтобы не мигало."""
+
+    def __init__(self) -> None:
+        self.night = False
+        self.level = 0.0
+        self._since: float | None = None  # с какого момента кадр противоречит текущему режиму
+
+    def update(self, frame: np.ndarray, now: float) -> bool:
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            return self.night
+        self.level = color_level(frame)
+        looks_night = self.level < NIGHT_COLOR_SHARE
+        if looks_night == self.night:
+            self._since = None
+        elif self._since is None:
+            self._since = now
+        elif now - self._since >= NIGHT_SWITCH_AFTER:
+            self.night, self._since = looks_night, None
+        return self.night
+
+
+def parse_zone(raw) -> tuple[float, float, float, float] | None:
+    """Зона анализа: [лево, верх, право, низ] в долях кадра (0–1). None — весь кадр."""
+    if raw in (None, "", []):
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError("зона — это четыре числа [лево, верх, право, низ] от 0 до 1")
+    try:
+        x1, y1, x2, y2 = (float(v) for v in raw)
+    except (TypeError, ValueError):
+        raise ValueError("зона — это четыре числа [лево, верх, право, низ] от 0 до 1") from None
+    if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+        raise ValueError("зона: нужно 0 ≤ лево < право ≤ 1 и 0 ≤ верх < низ ≤ 1")
+    if (x2 - x1) * (y2 - y1) < 0.01:
+        raise ValueError("зона слишком маленькая (меньше 1 % кадра)")
+    if (x1, y1, x2, y2) == (0, 0, 1, 1):
+        return None
+    return round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)
+
 
 class MotionGate:
     """Дешёвый детектор движения: разница с плавно обновляемым фоном на уменьшенном сером кадре."""
@@ -114,6 +174,9 @@ class StreamPipeline(CameraPipeline):
         super().__init__(camera, analyzer, db, events, cfg)
         self._cfg = cfg  # общий словарь настроек: переключатель «только при движении» действует сразу
         self._gate = MotionGate()
+        self._night = NightDetector()
+        self.night = False
+        self.zone: tuple[float, float, float, float] | None = None  # анализировать только эту часть кадра
         self._active_until = 0.0  # анализировать до этого времени (было движение)
         self._woken_until = 0.0   # «разбудили» из Home Assistant (например, звонок в домофон)
         self._last_face = 0.0
@@ -131,6 +194,21 @@ class StreamPipeline(CameraPipeline):
         """Анализировать каждый кадр следующие seconds секунд, даже без движения."""
         self._woken_until = max(self._woken_until, time.time() + seconds)
 
+    def _zone_box(self, frame: np.ndarray) -> tuple[int, int, int, int] | None:
+        if self.zone is None:
+            return None
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = self.zone
+        return int(x1 * w), int(y1 * h), max(int(x2 * w), int(x1 * w) + 1), max(int(y2 * h), int(y1 * h) + 1)
+
+    def _quality(self) -> dict | None:
+        """Ночью — мягче порог резкости, остальные пороги те же."""
+        if not self.night:
+            return None
+        q = dict(self._cfg["quality"])
+        q["min_blur"] = q["min_blur"] * NIGHT_BLUR_FACTOR
+        return q
+
     def _should_analyze(self, frame: np.ndarray, now: float) -> bool:
         if self._gate.check(frame):
             self._active_until = now + MOTION_HOLD
@@ -140,7 +218,11 @@ class StreamPipeline(CameraPipeline):
 
     def process(self, frame: np.ndarray) -> np.ndarray:
         now = time.time()
-        self.analyzing = self._should_analyze(frame, now)
+        self.night = self._night.update(frame, now)
+        self.recognizer.night = self.night
+        box = self._zone_box(frame)
+        region = frame if box is None else frame[box[1]:box[3], box[0]:box[2]]
+        self.analyzing = self._should_analyze(region, now)
         if not self.analyzing:  # пусто и тихо — нейросети не запускаем, только показываем кадр
             with self._frame_cond:
                 self._frame, self._items, self._n_faces = frame, [], 0
@@ -148,7 +230,12 @@ class StreamPipeline(CameraPipeline):
                 self._frame_cond.notify_all()
             return self.view
         started = time.time()
-        faces = self.analyzer.analyze(frame)
+        faces = self.analyzer.analyze(region, quality=self._quality())
+        if box is not None:  # координаты из зоны — обратно в координаты всего кадра
+            offset = np.array([box[0], box[1]], np.float32)
+            for f in faces:
+                f.bbox = f.bbox + np.tile(offset, 2)
+                f.kps = f.kps + offset
         if faces:
             self._last_face = now
         tracks, _lost = self.tracker.update([f.bbox for f in faces], now)
@@ -180,6 +267,14 @@ class StreamPipeline(CameraPipeline):
             self._frame_cond.notify_all()
         return self.view
 
+    def zone_preview(self, zone) -> np.ndarray:
+        """Последний кадр без разметки лиц — с сеткой и зоной (для настройки зоны в Home Assistant)."""
+        with self._frame_cond:
+            frame = self._frame
+        if frame is None or not self.camera.connected:
+            return self.view
+        return draw_zone_grid(frame, zone)
+
     def present(self, timeout: float) -> list[dict]:
         """Кто был в кадре за последние timeout секунд."""
         cutoff = time.time() - timeout
@@ -201,8 +296,49 @@ class StreamPipeline(CameraPipeline):
             return self.view
         state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}" if self.analyzing
                  else "ожидание движения")
-        header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}"
+        night = " | ночь (ИК)" if self.night else ""
+        header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}{night}"
+        box = self._zone_box(frame)
+        if box is not None:  # зона анализа — жёлтая рамка, всё вне её затемнено
+            shade = (frame * 0.45).astype(np.uint8)
+            shade[box[1]:box[3], box[0]:box[2]] = frame[box[1]:box[3], box[0]:box[2]]
+            cv2.rectangle(shade, (box[0], box[1]), (box[2] - 1, box[3] - 1), (0, 220, 255),
+                          max(1, frame.shape[1] // 640))
+            frame = shade
         return annotate(frame, items, header)
+
+
+def _source_part(spec: dict) -> dict:
+    return {k: v for k, v in spec.items() if k != "zone"}
+
+
+def _zone_text(zone) -> str:
+    if not zone:
+        return "весь кадр"
+    x1, y1, x2, y2 = (round(v * 100) for v in zone)
+    return f"{x1}–{x2} % по ширине, {y1}–{y2} % по высоте"
+
+
+def draw_zone_grid(frame: np.ndarray, zone) -> np.ndarray:
+    """Кадр для настройки зоны: сетка через 10 % с подписями и предлагаемая зона (жёлтая рамка)."""
+    out = frame.copy()
+    h, w = out.shape[:2]
+    if zone:
+        x1, y1, x2, y2 = int(zone[0] * w), int(zone[1] * h), int(zone[2] * w), int(zone[3] * h)
+        shade = (out * 0.45).astype(np.uint8)
+        shade[y1:y2, x1:x2] = out[y1:y2, x1:x2]
+        out = shade
+    scale = max(0.4, w / 1600)
+    for i in range(1, 10):
+        x, y = w * i // 10, h * i // 10
+        cv2.line(out, (x, 0), (x, h), (255, 255, 255), 1)
+        cv2.line(out, (0, y), (w, y), (255, 255, 255), 1)
+        for text, org in ((str(i * 10), (x + 3, int(18 * scale) + 4)), (str(i * 10), (3, y - 4))):
+            cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6 * scale, (255, 255, 255), 1, cv2.LINE_AA)
+    if zone:
+        cv2.rectangle(out, (x1, y1), (max(x1, x2 - 1), max(y1, y2 - 1)), (0, 220, 255), max(2, w // 400))
+    return out
 
 
 @dataclass
@@ -220,6 +356,8 @@ class Stream:
             "analysis_fps": round(float(self.pipeline.proc_fps), 1),
             "frame_ms": round(float(self.pipeline.analyze_ms)),
             "analyzing": bool(self.pipeline.analyzing),
+            "night": bool(self.pipeline.night),
+            "zone": list(self.pipeline.zone) if self.pipeline.zone else None,
         }
 
 
@@ -398,6 +536,49 @@ class FaceService:
         logger.info("Удалены все незнакомцы: %d", len(unknowns))
         return len(unknowns)
 
+    def merge_duplicate_unknowns(self) -> list[dict]:
+        """Найти незнакомцев, которые на самом деле один человек (unknown_5 и unknown_8 в разном свете),
+        и объединить их: более поздний вливается в более раннего. Порог строже, чем для узнавания,
+        чтобы не склеить двух разных людей. Возвращает список объединений {"from", "to", "similarity"}."""
+        threshold = float(self.cfg["unknowns"].get("merge_threshold", 0.5))
+        with self.db._lock:
+            unknowns = sorted((p for p in self.db.list_persons() if p.is_unknown), key=lambda p: p.id)
+            if len(unknowns) < 2:
+                return []
+            vecs = {p.id: self.db._matrix[self.db._owner == p.id] for p in unknowns}
+        # Для каждой пары — лучшее сходство между их ракурсами; объединяем по цепочке (A~B, B~C → A, B, C).
+        parent = {p.id: p.id for p in unknowns}
+
+        def root(pid: int) -> int:
+            while parent[pid] != pid:
+                parent[pid] = parent[parent[pid]]
+                pid = parent[pid]
+            return pid
+
+        best: dict[int, float] = {}
+        for i, a in enumerate(unknowns):
+            for b in unknowns[i + 1:]:
+                if not len(vecs[a.id]) or not len(vecs[b.id]):
+                    continue
+                sim = float((vecs[a.id] @ vecs[b.id].T).max())
+                if sim >= threshold:
+                    ra, rb = root(a.id), root(b.id)
+                    if ra != rb:
+                        parent[max(ra, rb)] = min(ra, rb)  # оставляем самого раннего (меньший id)
+                    best[b.id] = max(best.get(b.id, 0.0), sim)
+        names = {p.id: p.name for p in unknowns}
+        merged = []
+        for p in unknowns:
+            target = root(p.id)
+            if target == p.id:
+                continue
+            self.db.merge(names[p.id], names[target])
+            merged.append({"from": names[p.id], "to": names[target], "similarity": round(best.get(p.id, threshold), 3)})
+        if merged:
+            logger.info("Склеены незнакомцы-дубли: %s",
+                        ", ".join(f"{m['from']} → {m['to']} ({m['similarity']:.2f})" for m in merged))
+        return merged
+
     def wake(self, sid: str, seconds: float) -> bool:
         stream = self.get(sid)
         if stream is None:
@@ -426,6 +607,15 @@ class FaceService:
         sid = str(spec.get("id", ""))
         if not STREAM_ID_RE.match(sid):
             raise ValueError(f"Неверный id потока: {sid!r} (только a-z, 0-9, _)")
+        try:
+            zone = parse_zone(spec.get("zone"))
+        except ValueError as e:
+            raise ValueError(f"Поток {sid}: {e}") from None
+        out = self._validate_source(sid, spec)
+        out["zone"] = zone
+        return out
+
+    def _validate_source(self, sid: str, spec: dict) -> dict:
         kind = spec.get("kind")
         if kind == "server":
             name = spec.get("camera")
@@ -462,8 +652,12 @@ class FaceService:
             wanted[spec["id"]] = spec
         with self._lock:
             for sid in list(self.streams):
-                if sid not in wanted or self.streams[sid].spec != wanted[sid]:
+                if sid not in wanted or _source_part(self.streams[sid].spec) != _source_part(wanted[sid]):
                     self._stop_stream(sid)
+                elif self.streams[sid].spec != wanted[sid]:  # поменялась только зона — без переподключения к камере
+                    self.streams[sid].spec = wanted[sid]
+                    self.streams[sid].pipeline.zone = wanted[sid]["zone"]
+                    logger.info("Поток %s: зона анализа %s", sid, _zone_text(wanted[sid]["zone"]))
             for sid, spec in wanted.items():
                 if sid not in self.streams:
                     self._start_stream(spec)
@@ -474,11 +668,12 @@ class FaceService:
     def _start_stream(self, spec: dict) -> None:
         source = self._make_source(spec)
         pipeline = StreamPipeline(source, self.analyzer, self.db, self.events, self.cfg)
+        pipeline.zone = spec["zone"]
         self.streams[spec["id"]] = Stream(spec["id"], spec, source, pipeline)
         source.start()
         pipeline.start()
         where = spec.get("camera") or mask_source(spec.get("url", "кадры от Home Assistant"))
-        logger.info("Поток %s запущен: %s", spec["id"], where)
+        logger.info("Поток %s запущен: %s, зона анализа %s", spec["id"], where, _zone_text(spec["zone"]))
 
     def _stop_stream(self, sid: str) -> None:
         stream = self.streams.pop(sid)

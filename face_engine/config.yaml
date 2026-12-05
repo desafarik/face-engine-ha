@@ -1,5 +1,5 @@
 name: Face Engine
-version: "1.3.0"
+version: "1.4.0"
 slug: face_engine
 description: Локальное распознавание лиц для камер Home Assistant
 arch:
@@ -26,6 +26,7 @@ options:
   known_threshold: 0.42
   unknown_threshold: 0.28
   unknown_keep_days: 14
+  unknown_merge_threshold: 0.5
   learning: true
   save_snapshots: false
   log_level: info
@@ -37,6 +38,7 @@ schema:
   known_threshold: float(0.2,0.9)
   unknown_threshold: float(0.1,0.6)
   unknown_keep_days: int(1,365)
+  unknown_merge_threshold: float(0.4,0.9)
   learning: bool
   save_snapshots: bool
   log_level: list(debug|info|warning|error)

@@ -53,6 +53,7 @@ from .const import (
     CONF_DELAY_OFF,
     CONF_PERSONS,
     CONF_VIDEO_MODE,
+    CONF_ZONES,
     DEFAULT_DELAY_OFF,
     DEFAULT_PORT,
     DOMAIN,
@@ -64,6 +65,13 @@ from .const import (
     VIDEO_STREAM,
 )
 from .hub import mask_url
+from .views import photo_link, zone_link
+
+
+def _percent() -> NumberSelector:
+    return NumberSelector(NumberSelectorConfig(
+        min=0, max=100, step=5, mode=NumberSelectorMode.SLIDER, unit_of_measurement="%",
+    ))
 
 _TEXTS = {
     "ru": {
@@ -282,6 +290,9 @@ class PeopleOptionsFlow(OptionsFlow):
 
     def __init__(self) -> None:
         self._message = ""
+        self._person: dict | None = None  # кого переименовываем
+        self._stream: str | None = None   # камера, для которой настраивается зона
+        self._zone: list[float] | None = None  # зона, показанная на предпросмотре
 
     def _hub(self):
         if self.config_entry.state is not ConfigEntryState.LOADED:
@@ -294,7 +305,7 @@ class PeopleOptionsFlow(OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if self._hub() is None:
             return self._done("not_loaded")
-        return self.async_show_menu(step_id="init", menu_options=["add_photos", "add_camera", "rename", "delete"])
+        return self.async_show_menu(step_id="init", menu_options=["add_photos", "add_camera", "rename", "delete", "zone"])
 
     async def _persons(self) -> list[dict] | None:
         try:
@@ -383,23 +394,117 @@ class PeopleOptionsFlow(OptionsFlow):
         )
 
     async def async_step_rename(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Шаг 1: кого переименовать. Шаг 2 (rename_name) показывает его лицо и спрашивает новое имя."""
         persons = await self._persons()
         if persons is None:
             return self._done("cannot_connect")
         if not persons:
             return self._done("no_people")
-        errors, placeholders = {}, {"error": ""}
+        if user_input is not None:
+            pid = int(user_input["person"])
+            self._person = next((p for p in persons if p["id"] == pid), {"id": pid, "name": str(pid)})
+            return await self.async_step_rename_name()
+        schema = vol.Schema({vol.Required("person"): self._person_selector(persons)})
+        return self.async_show_form(step_id="rename", data_schema=schema)
+
+    async def async_step_rename_name(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        person = self._person
+        errors, error = {}, ""
         if user_input is not None:
             try:
-                result = await self._hub().api.rename_person(int(user_input["person"]), user_input[CONF_NAME])
+                result = await self._hub().api.rename_person(person["id"], user_input[CONF_NAME])
                 return self._done("person_renamed", name=result["name"])
             except BridgeError as err:
-                errors, placeholders = {"base": "rename_failed"}, {"error": str(err).split(": ", 1)[-1]}
-        schema = vol.Schema({vol.Required("person"): self._person_selector(persons), vol.Required(CONF_NAME): TextSelector()})
+                errors, error = {"base": "rename_failed"}, str(err).split(": ", 1)[-1]
+        photo = (f"![{person['name']}]({photo_link(self.hass, self.config_entry.entry_id, person['id'])})"
+                 if person.get("photo_ts") else "—")
         return self.async_show_form(
-            step_id="rename", data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
-            errors=errors, description_placeholders=placeholders,
+            step_id="rename_name",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema({vol.Required(CONF_NAME): TextSelector()}), user_input or {}
+            ),
+            errors=errors,
+            description_placeholders={"person": person["name"], "photo": photo, "error": error},
         )
+
+    # ---------- зона анализа ----------
+
+    def _streams(self) -> dict[str, str]:
+        hub = self._hub()
+        return {sid: hub.stream_label(sid) for sid in hub.streams}
+
+    async def async_step_zone(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Выбрать камеру (если их несколько), потом — зону на её кадре."""
+        streams = self._streams()
+        if not streams:
+            return self._done("no_cameras")
+        if user_input is not None or len(streams) == 1:
+            self._stream = user_input["stream"] if user_input else next(iter(streams))
+            self._zone = self._hub().zone(self._stream)
+            return await self.async_step_zone_edit()
+        schema = vol.Schema({vol.Required("stream"): SelectSelector(SelectSelectorConfig(
+            options=[SelectOptionDict(value=sid, label=label) for sid, label in streams.items()],
+            mode=SelectSelectorMode.LIST,
+        ))})
+        return self.async_show_form(step_id="zone", data_schema=schema)
+
+    async def async_step_zone_edit(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        hub, sid = self._hub(), self._stream
+        errors = {}
+        action = "preview"
+        if user_input is not None:
+            action = user_input["action"]
+            if action == "reset":
+                return await self._save_zone(None)
+            left, top, right, bottom = (float(user_input[k]) for k in ("left", "top", "right", "bottom"))
+            if right - left < 5 or bottom - top < 5:
+                errors["base"] = "zone_too_small"
+            else:
+                self._zone = [round(left / 100, 2), round(top / 100, 2), round(right / 100, 2), round(bottom / 100, 2)]
+                if self._zone == [0, 0, 1, 1]:
+                    self._zone = None
+                if action == "save":
+                    return await self._save_zone(self._zone)
+            action = "save"  # после предпросмотра по умолчанию предлагаем сохранить
+        zone = self._zone or [0, 0, 1, 1]
+        schema = vol.Schema({
+            vol.Required("left"): _percent(),
+            vol.Required("top"): _percent(),
+            vol.Required("right"): _percent(),
+            vol.Required("bottom"): _percent(),
+            vol.Required("action"): SelectSelector(SelectSelectorConfig(
+                options=["preview", "save", "reset"], translation_key="zone_action", mode=SelectSelectorMode.LIST,
+            )),
+        })
+        values = {"left": zone[0] * 100, "top": zone[1] * 100, "right": zone[2] * 100, "bottom": zone[3] * 100,
+                  "action": action}
+        stream = hub.stream_status.get(sid, {})
+        return self.async_show_form(
+            step_id="zone_edit",
+            data_schema=self.add_suggested_values_to_schema(schema, values),
+            errors=errors,
+            description_placeholders={
+                "camera": self._streams().get(sid, sid),
+                "image": f"![кадр]({zone_link(self.hass, self.config_entry.entry_id, sid, self._zone)})"
+                if stream.get("connected") else "_(камера сейчас не на связи — кадра нет)_",
+            },
+        )
+
+    async def _save_zone(self, zone: list[float] | None) -> ConfigFlowResult:
+        zones = dict(self.config_entry.options.get(CONF_ZONES, {}))
+        if zone:
+            zones[self._stream] = zone
+        else:
+            zones.pop(self._stream, None)
+        label = self._streams().get(self._stream, self._stream)
+        # Обновление настроек перезагрузит интеграцию; дополнение сменит зону без переподключения к камере.
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, options={**self.config_entry.options, CONF_ZONES: zones}
+        )
+        if not zone:
+            return self._done("zone_cleared", camera=label)
+        return self._done("zone_saved", camera=label, left=f"{zone[0] * 100:g}", top=f"{zone[1] * 100:g}",
+                          right=f"{zone[2] * 100:g}", bottom=f"{zone[3] * 100:g}")
 
     async def async_step_delete(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         persons = await self._persons()

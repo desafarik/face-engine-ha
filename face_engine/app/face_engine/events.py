@@ -22,6 +22,7 @@ class FaceEvent:
     is_unknown: bool
     similarity: float
     snapshot: str | None = None
+    night: bool = False  # кадр чёрно-белый (ночью камера на ИК-подсветке)
     timestamp: float = field(default_factory=time.time)
 
 

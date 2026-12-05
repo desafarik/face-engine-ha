@@ -47,6 +47,7 @@ class Recognizer:
         self.unk = cfg["unknowns"]
         self.ev = cfg["events"]
         self.snap_dir = Path(cfg["storage"]["dir"]) / "snapshots"
+        self.night = False  # выставляет конвейер камеры: картинка сейчас чёрно-белая (ИК-подсветка)
 
     def _identity(self, track: Track) -> Identity:
         if track.identity is None:
@@ -155,6 +156,6 @@ class Recognizer:
                 snapshot = str(path)
         self.events.emit(
             FaceEvent(kind, self.camera, ident.name, ident.person_id, ident.state == "unknown",
-                      round(float(ident.similarity), 3), snapshot),
+                      round(float(ident.similarity), 3), snapshot, self.night),
             force=force,
         )

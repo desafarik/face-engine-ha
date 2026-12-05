@@ -18,6 +18,9 @@ configuration:
     description: Below this similarity the person counts as a stranger
   unknown_keep_days:
     name: Days to remember strangers
+  unknown_merge_threshold:
+    name: Duplicate stranger merge threshold
+    description: Once a day, strangers this similar are merged into one. Higher is more cautious (default 0.5).
   learning:
     name: Learning
     description: Add new angles to confidently recognized people

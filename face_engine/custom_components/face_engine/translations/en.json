@@ -44,7 +44,8 @@
           "add_photos": "Add a person from photos",
           "add_camera": "Add a person from a camera",
           "rename": "Rename (also a stranger)",
-          "delete": "Delete a person"
+          "delete": "Delete a person",
+          "zone": "Camera analysis zone"
         }
       },
       "add_photos": {
@@ -70,10 +71,9 @@
       },
       "rename": {
         "title": "Rename",
-        "description": "If the new name already exists the records are merged (this is how a stranger joins a known person).",
+        "description": "Who to rename? The next step shows their photo.",
         "data": {
-          "person": "Who",
-          "name": "New name"
+          "person": "Person"
         }
       },
       "delete": {
@@ -83,6 +83,31 @@
           "person": "Who",
           "confirm": "Yes, delete"
         }
+      },
+      "rename_name": {
+        "title": "Rename “{person}”",
+        "description": "{photo}\n\nNew name for “{person}”. If the name already exists, the records are merged (useful when a stranger turns out to be someone you know).",
+        "data": {
+          "name": "New name"
+        }
+      },
+      "zone": {
+        "title": "Analysis zone",
+        "description": "Which camera?",
+        "data": {
+          "stream": "Camera"
+        }
+      },
+      "zone_edit": {
+        "title": "Analysis zone: {camera}",
+        "description": "{image}\n\nThe engine only looks for faces inside the yellow frame, e.g. right at the door. Grid lines are every 10 %. Set the edges, choose “Show on frame” to check, then “Save”.",
+        "data": {
+          "left": "Left edge",
+          "top": "Top edge",
+          "right": "Right edge",
+          "bottom": "Bottom edge",
+          "action": "Action"
+        }
       }
     },
     "error": {
@@ -90,7 +115,8 @@
       "rename_failed": "Failed: {error}",
       "no_photos": "Upload at least one photo",
       "camera_failed": "Could not get snapshots from the camera",
-      "not_confirmed": "Confirm the deletion"
+      "not_confirmed": "Confirm the deletion",
+      "zone_too_small": "Zone too small: right must exceed left and bottom must exceed top by at least 5 %"
     },
     "abort": {
       "person_saved": "Saved: {name}, photos added: {added}{merged}. Skipped: {skipped}",
@@ -98,7 +124,10 @@
       "person_deleted": "{name} deleted",
       "no_people": "Nobody in the database yet",
       "not_loaded": "The integration is not loaded: check that the add-on is running",
-      "cannot_connect": "The add-on does not respond"
+      "cannot_connect": "The add-on does not respond",
+      "no_cameras": "Add a rule with a camera first",
+      "zone_saved": "Zone for “{camera}” saved: {left}–{right} % wide, {top}–{bottom} % high",
+      "zone_cleared": "“{camera}” analyses the whole frame again"
     }
   },
   "config_subentries": {
@@ -160,6 +189,13 @@
         "stream": "Video stream (the add-on connects to the camera itself, faster)",
         "snapshots": "Snapshots through Home Assistant (2 per second)"
       }
+    },
+    "zone_action": {
+      "options": {
+        "preview": "Show on frame",
+        "save": "Save",
+        "reset": "Reset to whole frame"
+      }
     }
   },
   "entity": {
@@ -203,6 +239,9 @@
     "button": {
       "delete_unknowns": {
         "name": "Delete all strangers"
+      },
+      "merge_unknowns": {
+        "name": "Merge duplicate strangers"
       }
     }
   },

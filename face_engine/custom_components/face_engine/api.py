@@ -85,6 +85,13 @@ class FaceBridgeApi:
     async def snapshot(self, stream_id: str) -> bytes:
         return await self._request("GET", f"/api/streams/{stream_id}/snapshot.jpg")
 
+    async def zone_preview(self, stream_id: str, zone: str | None = None) -> bytes:
+        query = f"?zone={zone}" if zone else ""
+        return await self._request("GET", f"/api/streams/{stream_id}/zone.jpg{query}")
+
+    async def merge_unknowns(self) -> list[dict]:
+        return (await self._request("POST", "/api/persons/merge_unknowns", timeout=60))["merged"]
+
     def ws_connect(self) -> Any:
         return self.session.ws_connect(self.url("/api/ws"), headers=self.headers, heartbeat=30)
 
