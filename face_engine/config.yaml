@@ -1,0 +1,42 @@
+name: Face Engine
+version: "1.3.0"
+slug: face_engine
+description: Локальное распознавание лиц для камер Home Assistant
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: auto
+hassio_api: true
+discovery:
+  - face_engine
+map:
+  - type: homeassistant_config   # чтобы положить интеграцию в custom_components
+    read_only: false
+ports:
+  8765/tcp: null                 # API; наружу не открыт — Home Assistant ходит к дополнению по внутренней сети
+ports_description:
+  8765/tcp: API распознавания (нужен только для доступа не из Home Assistant)
+options:
+  install_integration: true
+  model: buffalo_l
+  det_size: "640"
+  process_fps: 3
+  known_threshold: 0.42
+  unknown_threshold: 0.28
+  unknown_keep_days: 14
+  learning: true
+  save_snapshots: false
+  log_level: info
+schema:
+  install_integration: bool
+  model: list(buffalo_l|buffalo_s)
+  det_size: list(320|480|640)
+  process_fps: float(0.5,30)
+  known_threshold: float(0.2,0.9)
+  unknown_threshold: float(0.1,0.6)
+  unknown_keep_days: int(1,365)
+  learning: bool
+  save_snapshots: bool
+  log_level: list(debug|info|warning|error)

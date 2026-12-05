@@ -1,0 +1,428 @@
+"""Настройка: подключение к дополнению, правила «камера + люди → бинарный сенсор», управление людьми."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+try:  # Home Assistant 2026+ использует probatio, более ранние — voluptuous (API совпадает)
+    import probatio as vol
+except ImportError:  # pragma: no cover
+    import voluptuous as vol
+
+from homeassistant.components.camera import async_get_image
+from homeassistant.components.file_upload import process_uploaded_file
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    ConfigFlowResult,
+    ConfigSubentryFlow,
+    OptionsFlow,
+    SubentryFlowResult,
+)
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.service_info.hassio import HassioServiceInfo
+from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT, CONF_TOKEN
+from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
+    FileSelector,
+    FileSelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
+
+from .api import BridgeAuthError, BridgeError, FaceBridgeApi
+from .const import (
+    ANY_KNOWN,
+    ANY_UNKNOWN,
+    CONF_CAMERA,
+    CONF_DELAY_OFF,
+    CONF_PERSONS,
+    CONF_VIDEO_MODE,
+    DEFAULT_DELAY_OFF,
+    DEFAULT_PORT,
+    DOMAIN,
+    SERVER_CAMERA_PREFIX,
+    SUBENTRY_RULE,
+    URL_SCHEMES,
+    VIDEO_AUTO,
+    VIDEO_SNAPSHOTS,
+    VIDEO_STREAM,
+)
+from .hub import mask_url
+
+_TEXTS = {
+    "ru": {
+        ANY_KNOWN: "★ Любой известный человек",
+        ANY_UNKNOWN: "★ Любой незнакомец",
+        "unknown": "незнакомец",
+        "server": "камера дополнения",
+    },
+    "en": {
+        ANY_KNOWN: "★ Any known person",
+        ANY_UNKNOWN: "★ Any stranger",
+        "unknown": "stranger",
+        "server": "add-on camera",
+    },
+}
+
+CONNECTION_SCHEMA = vol.Schema({
+    vol.Required(CONF_HOST): TextSelector(),
+    vol.Required(CONF_PORT, default=DEFAULT_PORT): vol.All(
+        NumberSelector(NumberSelectorConfig(min=1, max=65535, mode=NumberSelectorMode.BOX)), vol.Coerce(int)
+    ),
+    vol.Required(CONF_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+})
+
+
+async def _check_connection(hass, data: dict) -> tuple[dict, dict | None]:
+    api = FaceBridgeApi(async_get_clientsession(hass), data[CONF_HOST], data[CONF_PORT], data[CONF_TOKEN])
+    try:
+        return {}, await api.info()
+    except BridgeAuthError:
+        return {"base": "invalid_auth"}, None
+    except BridgeError:
+        return {"base": "cannot_connect"}, None
+
+
+class FaceEngineConfigFlow(ConfigFlow, domain=DOMAIN):
+    VERSION = 1
+
+    _discovered: dict[str, Any] | None = None
+
+    @classmethod
+    @callback
+    def async_get_supported_subentry_types(cls, config_entry: ConfigEntry) -> dict[str, type[ConfigSubentryFlow]]:
+        return {SUBENTRY_RULE: RuleSubentryFlow}
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return PeopleOptionsFlow()
+
+    async def async_step_hassio(self, discovery_info: HassioServiceInfo) -> ConfigFlowResult:
+        """Дополнение Face Engine запустилось и сообщило свой адрес и токен."""
+        cfg = discovery_info.config
+        data = {CONF_HOST: cfg["host"], CONF_PORT: int(cfg.get("port", DEFAULT_PORT)), CONF_TOKEN: cfg["token"]}
+        await self.async_set_unique_id(discovery_info.uuid)
+        self._abort_if_unique_id_configured(updates=data)
+        self._discovered = data
+        self.context["title_placeholders"] = {"name": discovery_info.name}
+        return await self.async_step_hassio_confirm()
+
+    async def async_step_hassio_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        assert self._discovered is not None
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors, _info = await _check_connection(self.hass, self._discovered)
+            if not errors:
+                return self.async_create_entry(title="Face Engine", data=self._discovered)
+        return self.async_show_form(step_id="hassio_confirm", errors=errors)
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_input[CONF_HOST] = user_input[CONF_HOST].strip()
+            self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST], CONF_PORT: user_input[CONF_PORT]})
+            errors, _info = await _check_connection(self.hass, user_input)
+            if not errors:
+                return self.async_create_entry(title=f"Face Engine ({user_input[CONF_HOST]})", data=user_input)
+        return self.async_show_form(
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(CONNECTION_SCHEMA, user_input),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            user_input[CONF_HOST] = user_input[CONF_HOST].strip()
+            errors, _info = await _check_connection(self.hass, user_input)
+            if not errors:
+                return self.async_update_and_abort(
+                    entry, title=f"Face Engine ({user_input[CONF_HOST]})", data_updates=user_input
+                )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(CONNECTION_SCHEMA, user_input or dict(entry.data)),
+            errors=errors,
+        )
+
+
+class RuleSubentryFlow(ConfigSubentryFlow):
+    """Правило: на какой камере и каких людей ждать. Результат — бинарный сенсор."""
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        return await self._rule_form("user", user_input)
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> SubentryFlowResult:
+        return await self._rule_form("reconfigure", user_input)
+
+    def _t(self, key: str) -> str:
+        lang = "ru" if self.hass.config.language.startswith("ru") else "en"
+        return _TEXTS[lang][key]
+
+    def _camera_options(self, server_cameras: list[dict], current: str | None) -> list[SelectOptionDict]:
+        options = [
+            SelectOptionDict(value=f"{SERVER_CAMERA_PREFIX}{c['name']}", label=f"{c['name']} — {self._t('server')}")
+            for c in server_cameras
+        ]
+        ent_reg = er.async_get(self.hass)
+        ha_cams = []
+        for state in self.hass.states.async_all("camera"):
+            ent = ent_reg.async_get(state.entity_id)
+            if ent is not None and ent.platform == DOMAIN:  # собственные камеры с разметкой не предлагаем
+                continue
+            name = state.attributes.get("friendly_name") or state.entity_id
+            ha_cams.append(SelectOptionDict(value=state.entity_id, label=f"{name} ({state.entity_id})"))
+        options += sorted(ha_cams, key=lambda o: o["label"].lower())
+        if current and all(o["value"] != current for o in options):
+            options.append(SelectOptionDict(value=current, label=mask_url(current)))
+        return options
+
+    def _person_options(self, persons: list[dict]) -> list[SelectOptionDict]:
+        options = [
+            SelectOptionDict(value=ANY_KNOWN, label=self._t(ANY_KNOWN)),
+            SelectOptionDict(value=ANY_UNKNOWN, label=self._t(ANY_UNKNOWN)),
+        ]
+        for p in sorted(persons, key=lambda p: (p["is_unknown"], p["name"].lower())):
+            label = f"{p['name']} ({self._t('unknown')})" if p["is_unknown"] else p["name"]
+            options.append(SelectOptionDict(value=str(p["id"]), label=label))
+        return options
+
+    async def _rule_form(self, step_id: str, user_input: dict[str, Any] | None) -> SubentryFlowResult:
+        entry = self._get_entry()
+        if entry.state is not ConfigEntryState.LOADED:
+            return self.async_abort(reason="not_loaded")
+        hub = entry.runtime_data
+        try:
+            server_cameras = await hub.api.cameras()
+            persons = await hub.api.persons()
+        except BridgeError:
+            return self.async_abort(reason="cannot_connect")
+
+        subentry = self._get_reconfigure_subentry() if step_id == "reconfigure" else None
+        current = dict(subentry.data) if subentry else {}
+        camera_options = self._camera_options(server_cameras, (user_input or current).get(CONF_CAMERA))
+        person_options = self._person_options(persons)
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            camera = str(user_input.get(CONF_CAMERA, "")).strip()
+            if camera not in {o["value"] for o in camera_options} and not camera.lower().startswith(URL_SCHEMES):
+                errors[CONF_CAMERA] = "invalid_camera"
+            if not user_input.get(CONF_PERSONS):
+                errors[CONF_PERSONS] = "no_persons"
+            if not errors:
+                data = {
+                    CONF_CAMERA: camera,
+                    CONF_PERSONS: list(user_input[CONF_PERSONS]),
+                    CONF_DELAY_OFF: int(user_input.get(CONF_DELAY_OFF, DEFAULT_DELAY_OFF)),
+                    CONF_VIDEO_MODE: user_input.get(CONF_VIDEO_MODE, VIDEO_AUTO),
+                }
+                title = str(user_input.get(CONF_NAME) or "").strip() or self._auto_title(
+                    data, camera_options, person_options
+                )
+                if subentry is None:
+                    return self.async_create_entry(title=title, data=data)
+                return self.async_update_and_abort(entry, subentry, title=title, data=data)
+
+        schema = vol.Schema({
+            vol.Optional(CONF_NAME): TextSelector(),
+            vol.Required(CONF_CAMERA): SelectSelector(SelectSelectorConfig(
+                options=camera_options, custom_value=True, mode=SelectSelectorMode.DROPDOWN,
+            )),
+            vol.Required(CONF_PERSONS): SelectSelector(SelectSelectorConfig(
+                options=person_options, multiple=True, mode=SelectSelectorMode.DROPDOWN,
+            )),
+            vol.Required(CONF_DELAY_OFF, default=DEFAULT_DELAY_OFF): NumberSelector(NumberSelectorConfig(
+                min=0, max=3600, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="s",
+            )),
+            vol.Required(CONF_VIDEO_MODE, default=VIDEO_AUTO): SelectSelector(SelectSelectorConfig(
+                options=[VIDEO_AUTO, VIDEO_STREAM, VIDEO_SNAPSHOTS], translation_key="video_mode",
+                mode=SelectSelectorMode.LIST,
+            )),
+        })
+        suggested = user_input or ({**current, CONF_NAME: subentry.title} if subentry else {})
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=self.add_suggested_values_to_schema(schema, suggested),
+            errors=errors,
+            description_placeholders={"device": hub.device or "?", "persons": str(len(persons))},
+        )
+
+    @staticmethod
+    def _auto_title(data: dict, camera_options: list, person_options: list) -> str:
+        labels = {o["value"]: o["label"] for o in person_options}
+        who = ", ".join(labels.get(p, p).lstrip("★ ") for p in data[CONF_PERSONS])
+        cam = next((o["label"] for o in camera_options if o["value"] == data[CONF_CAMERA]), mask_url(data[CONF_CAMERA]))
+        return f"{who} — {cam.split(' (')[0].split(' — ')[0]}"
+
+
+PHOTO_FIELDS = [f"photo_{i}" for i in range(1, 6)]
+
+
+class PeopleOptionsFlow(OptionsFlow):
+    """«Настроить» на странице интеграции: добавить, переименовать или удалить человека."""
+
+    def __init__(self) -> None:
+        self._message = ""
+
+    def _hub(self):
+        if self.config_entry.state is not ConfigEntryState.LOADED:
+            return None
+        return self.config_entry.runtime_data
+
+    def _done(self, reason: str, **placeholders: str) -> ConfigFlowResult:
+        return self.async_abort(reason=reason, description_placeholders=placeholders)
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if self._hub() is None:
+            return self._done("not_loaded")
+        return self.async_show_menu(step_id="init", menu_options=["add_photos", "add_camera", "rename", "delete"])
+
+    async def _persons(self) -> list[dict] | None:
+        try:
+            return await self._hub().api.persons()
+        except BridgeError:
+            return None
+
+    def _person_selector(self, persons: list[dict]) -> SelectSelector:
+        unknown = "незнакомец" if self.hass.config.language.startswith("ru") else "stranger"
+        return SelectSelector(SelectSelectorConfig(
+            options=[
+                SelectOptionDict(value=str(p["id"]), label=f"{p['name']} ({unknown})" if p["is_unknown"] else p["name"])
+                for p in sorted(persons, key=lambda p: (p["is_unknown"], p["name"].lower()))
+            ],
+            mode=SelectSelectorMode.DROPDOWN,
+        ))
+
+    async def _enroll(self, name: str, images: list[bytes]) -> tuple[ConfigFlowResult | None, dict, dict]:
+        try:
+            result = await self._hub().api.add_person(name, images)
+        except BridgeError as err:
+            return None, {"base": "enroll_failed"}, {"error": str(err).split(": ", 1)[-1]}
+        skipped = "; ".join(result.get("skipped", [])) or "—"
+        merged = result.get("merged_from")
+        return self._done(
+            "person_saved", name=result["person"]["name"], added=str(result["added"]), skipped=skipped,
+            merged=f" ({merged} → {result['person']['name']})" if merged else "",
+        ), {}, {}
+
+    async def async_step_add_photos(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors, placeholders = {}, {"error": ""}
+        if user_input is not None:
+            images = []
+            for field in PHOTO_FIELDS:
+                if file_id := user_input.get(field):
+                    def _read(fid=file_id) -> bytes:
+                        with process_uploaded_file(self.hass, fid) as path:
+                            return path.read_bytes()
+                    images.append(await self.hass.async_add_executor_job(_read))
+            if not images:
+                errors["base"] = "no_photos"
+            else:
+                done, errors, placeholders = await self._enroll(user_input[CONF_NAME], images)
+                if done:
+                    return done
+        schema = {vol.Required(CONF_NAME): TextSelector()}
+        for field in PHOTO_FIELDS:
+            schema[vol.Optional(field)] = FileSelector(FileSelectorConfig(accept="image/*"))
+        return self.async_show_form(
+            step_id="add_photos",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(schema), {CONF_NAME: user_input[CONF_NAME]} if user_input else {}
+            ),
+            errors=errors, description_placeholders=placeholders,
+        )
+
+    async def async_step_add_camera(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors, placeholders = {}, {"error": ""}
+        if user_input is not None:
+            images, loop = [], asyncio.get_running_loop()
+            end = loop.time() + float(user_input["seconds"])
+            while loop.time() < end:
+                started = loop.time()
+                try:
+                    images.append((await async_get_image(self.hass, user_input[CONF_CAMERA], timeout=10)).content)
+                except HomeAssistantError:
+                    pass
+                await asyncio.sleep(max(0.0, 0.7 - (loop.time() - started)))
+            if not images:
+                errors["base"] = "camera_failed"
+            else:
+                done, errors, placeholders = await self._enroll(user_input[CONF_NAME], images)
+                if done:
+                    return done
+        schema = vol.Schema({
+            vol.Required(CONF_NAME): TextSelector(),
+            vol.Required(CONF_CAMERA): EntitySelector(EntitySelectorConfig(domain="camera")),
+            vol.Required("seconds", default=8): NumberSelector(NumberSelectorConfig(
+                min=3, max=30, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="s",
+            )),
+        })
+        return self.async_show_form(
+            step_id="add_camera",
+            data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors, description_placeholders=placeholders,
+        )
+
+    async def async_step_rename(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        persons = await self._persons()
+        if persons is None:
+            return self._done("cannot_connect")
+        if not persons:
+            return self._done("no_people")
+        errors, placeholders = {}, {"error": ""}
+        if user_input is not None:
+            try:
+                result = await self._hub().api.rename_person(int(user_input["person"]), user_input[CONF_NAME])
+                return self._done("person_renamed", name=result["name"])
+            except BridgeError as err:
+                errors, placeholders = {"base": "rename_failed"}, {"error": str(err).split(": ", 1)[-1]}
+        schema = vol.Schema({vol.Required("person"): self._person_selector(persons), vol.Required(CONF_NAME): TextSelector()})
+        return self.async_show_form(
+            step_id="rename", data_schema=self.add_suggested_values_to_schema(schema, user_input or {}),
+            errors=errors, description_placeholders=placeholders,
+        )
+
+    async def async_step_delete(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        persons = await self._persons()
+        if persons is None:
+            return self._done("cannot_connect")
+        if not persons:
+            return self._done("no_people")
+        errors = {}
+        if user_input is not None:
+            if not user_input.get("confirm"):
+                errors["confirm"] = "not_confirmed"
+            else:
+                pid = int(user_input["person"])
+                name = next((p["name"] for p in persons if p["id"] == pid), str(pid))
+                try:
+                    await self._hub().api.delete_person(pid)
+                except BridgeError:
+                    return self._done("cannot_connect")
+                return self._done("person_deleted", name=name)
+        schema = vol.Schema({
+            vol.Required("person"): self._person_selector(persons),
+            vol.Required("confirm", default=False): BooleanSelector(),
+        })
+        return self.async_show_form(
+            step_id="delete", data_schema=self.add_suggested_values_to_schema(schema, user_input or {}), errors=errors
+        )

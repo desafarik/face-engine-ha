@@ -1,0 +1,27 @@
+# Face Engine для Home Assistant Container (без раздела «Дополнения»).
+#
+# 1. Укажите ниже путь к папке конфигурации Home Assistant — той, что у контейнера
+#    Home Assistant смонтирована как /config (в ней лежит configuration.yaml).
+# 2. docker compose up -d --build
+# 3. Перезапустите контейнер Home Assistant и добавьте интеграцию Face Engine:
+#    адрес 127.0.0.1, порт 8765, токен — из файла ./face-engine-data/token
+
+services:
+  face-engine:
+    build: ./face_engine
+    image: local/face-engine:1.3.0
+    container_name: face-engine
+    restart: unless-stopped
+    # Та же сеть, что у компьютера: Home Assistant (обычно тоже network_mode: host)
+    # обращается к движку по 127.0.0.1:8765, а движок видит камеры в локальной сети.
+    network_mode: host
+    volumes:
+      - ./face-engine-data:/data                    # модели, база лиц, токен, журнал
+      - /ПУТЬ/К/КОНФИГУ/HOMEASSISTANT:/homeassistant  # сюда ляжет custom_components/face_engine
+    environment:
+      TZ: Europe/Moscow
+      FACE_MODEL: buffalo_l          # buffalo_s — в 3–5 раз быстрее (Raspberry Pi, слабые мини-ПК)
+      FACE_DET_SIZE: "640"           # 640 / 480 / 320
+      FACE_PROCESS_FPS: "3"          # кадров в секунду на камеру (целое число)
+      FACE_UNKNOWN_KEEP_DAYS: "14"   # через сколько дней забывать незнакомцев
+      FACE_LOG_LEVEL: info

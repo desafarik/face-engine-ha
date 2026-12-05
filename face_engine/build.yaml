@@ -1,0 +1,4 @@
+# Базовый образ — Debian, а не Alpine: под musl нет сборок onnxruntime.
+build_from:
+  amd64: python:3.12-slim-bookworm
+  aarch64: python:3.12-slim-bookworm

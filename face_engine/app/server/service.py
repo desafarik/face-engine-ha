@@ -1,0 +1,506 @@
+"""Распознавание для Home Assistant: видеопотоки по запросу, кто сейчас в кадре, события.
+
+Home Assistant присылает список нужных потоков (PUT /api/streams), дополнение запускает и
+останавливает их сам. Поток бывает трёх видов:
+    server — камера из config.yaml движка (например, веб-камера ноутбука);
+    url    — RTSP/HTTP-адрес, который дополнение открывает само;
+    push   — кадры присылает Home Assistant (камеры без видеопотока).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from face_engine.analyzer import FaceAnalyzer
+from face_engine.camera import Camera
+from face_engine.config import mask_source, parse_source
+from face_engine.database import FaceDatabase
+from face_engine.draw import annotate
+from face_engine.events import EventBus, console_handler, jsonl_handler
+from face_engine.pipeline import CameraPipeline
+
+logger = logging.getLogger(__name__)
+
+UNNAMED = -1  # незнакомец, когда запоминание незнакомцев (unknowns.enabled) выключено
+STREAM_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+URL_SCHEMES = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://")
+
+
+class PushSource:
+    """Источник кадров, которые присылает Home Assistant. Повторяет интерфейс Camera."""
+
+    is_file = False
+    finished = False
+
+    def __init__(self, name: str):
+        self.cam_name = name
+        self.source = "push"
+        self.fps = 0.0
+        self._frame: np.ndarray | None = None
+        self._seq = 0
+        self._last = 0.0
+        self._cond = threading.Condition()
+        self._stopped = False
+        self._t0, self._n = time.time(), 0
+
+    @property
+    def connected(self) -> bool:
+        return time.time() - self._last < 10
+
+    def start(self) -> None:
+        pass
+
+    def push(self, frame: np.ndarray) -> None:
+        with self._cond:
+            self._frame, self._seq, self._last = frame, self._seq + 1, time.time()
+            self._cond.notify_all()
+        self._n += 1
+        if time.time() - self._t0 >= 5:
+            self.fps, self._t0, self._n = self._n / (time.time() - self._t0), time.time(), 0
+
+    def read(self, after_seq: int = 0, timeout: float = 1.0) -> tuple[int, np.ndarray | None]:
+        with self._cond:
+            self._cond.wait_for(lambda: self._seq > after_seq or self._stopped, timeout)
+            if self._seq > after_seq and self._frame is not None:
+                return self._seq, self._frame
+            return after_seq, None
+
+    def stop(self) -> None:
+        self._stopped = True
+        with self._cond:
+            self._cond.notify_all()
+
+
+MOTION_WIDTH = 160        # кадр для поиска движения уменьшается до этой ширины — это почти бесплатно
+MOTION_PIXEL_DIFF = 25    # насколько должна измениться яркость точки (0–255), чтобы считать её изменившейся
+MOTION_MIN_AREA = 0.004   # доля изменившихся точек кадра, с которой считается, что есть движение (0,4 %)
+MOTION_HOLD = 4.0         # с: столько анализировать после последнего движения
+FACE_HOLD = 5.0           # с: столько анализировать после последнего найденного лица (человек стоит неподвижно)
+
+
+class MotionGate:
+    """Дешёвый детектор движения: разница с плавно обновляемым фоном на уменьшенном сером кадре."""
+
+    def __init__(self) -> None:
+        self._bg: np.ndarray | None = None
+        self.level = 0.0  # доля изменившихся точек в последнем кадре
+
+    def check(self, frame: np.ndarray) -> bool:
+        h, w = frame.shape[:2]
+        small = cv2.resize(frame, (MOTION_WIDTH, max(1, int(h * MOTION_WIDTH / w))), interpolation=cv2.INTER_AREA)
+        gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        if self._bg is None or self._bg.shape != gray.shape:
+            self._bg = gray.astype(np.float32)
+            return True
+        diff = cv2.absdiff(gray, cv2.convertScaleAbs(self._bg))
+        cv2.accumulateWeighted(gray, self._bg, 0.3)
+        self.level = float((diff > MOTION_PIXEL_DIFF).mean())
+        return self.level >= MOTION_MIN_AREA
+
+
+class StreamPipeline(CameraPipeline):
+    """Конвейер движка + учёт, кто сейчас в кадре, и разметка кадра по запросу (а не на каждом кадре)."""
+
+    def __init__(self, camera, analyzer, db, events, cfg):
+        super().__init__(camera, analyzer, db, events, cfg)
+        self._cfg = cfg  # общий словарь настроек: переключатель «только при движении» действует сразу
+        self._gate = MotionGate()
+        self._active_until = 0.0  # анализировать до этого времени (было движение)
+        self._woken_until = 0.0   # «разбудили» из Home Assistant (например, звонок в домофон)
+        self._last_face = 0.0
+        self.analyzing = True
+        self.analyze_ms = 0.0
+        self._present: dict[int, dict] = {}
+        self._present_lock = threading.Lock()
+        self._frame: np.ndarray | None = None
+        self._items: list[dict] = []
+        self._n_faces = 0
+        self.seq = 0
+        self._frame_cond = threading.Condition()
+
+    def wake(self, seconds: float) -> None:
+        """Анализировать каждый кадр следующие seconds секунд, даже без движения."""
+        self._woken_until = max(self._woken_until, time.time() + seconds)
+
+    def _should_analyze(self, frame: np.ndarray, now: float) -> bool:
+        if self._gate.check(frame):
+            self._active_until = now + MOTION_HOLD
+        if not self._cfg["motion"]["only"]:
+            return True
+        return now < self._active_until or now < self._woken_until or now - self._last_face < FACE_HOLD
+
+    def process(self, frame: np.ndarray) -> np.ndarray:
+        now = time.time()
+        self.analyzing = self._should_analyze(frame, now)
+        if not self.analyzing:  # пусто и тихо — нейросети не запускаем, только показываем кадр
+            with self._frame_cond:
+                self._frame, self._items, self._n_faces = frame, [], 0
+                self.seq += 1
+                self._frame_cond.notify_all()
+            return self.view
+        started = time.time()
+        faces = self.analyzer.analyze(frame)
+        if faces:
+            self._last_face = now
+        tracks, _lost = self.tracker.update([f.bbox for f in faces], now)
+
+        items, seen = [], {}
+        for face, track in zip(faces, tracks):
+            if face.embedding is not None:
+                self.recognizer.observe(track, face, frame, now)
+            items.append(self._label(face, track))
+            ident = track.identity
+            if ident is not None and ident.state in ("known", "unknown"):
+                seen[ident.person_id if ident.person_id is not None else UNNAMED] = ident
+
+        with self._present_lock:
+            for pid, ident in seen.items():
+                # Имя — из базы, а не из трека: переименование (unknown_3 → «Петя») видно сразу.
+                person = self.recognizer.db.get_by_id(pid) if pid != UNNAMED else None
+                entry = self._present.setdefault(pid, {"person_id": pid, "first_seen": now})
+                entry.update(
+                    name=person.name if person else (ident.name or "Неизвестный"),
+                    is_unknown=person.is_unknown if person else ident.state == "unknown",
+                    similarity=round(float(ident.similarity), 3),
+                    last_seen=now,
+                )
+        self.analyze_ms = (time.time() - started) * 1000
+        with self._frame_cond:
+            self._frame, self._items, self._n_faces = frame, items, len(faces)
+            self.seq += 1
+            self._frame_cond.notify_all()
+        return self.view
+
+    def present(self, timeout: float) -> list[dict]:
+        """Кто был в кадре за последние timeout секунд."""
+        cutoff = time.time() - timeout
+        with self._present_lock:
+            for pid in [pid for pid, p in self._present.items() if p["last_seen"] < cutoff]:
+                del self._present[pid]
+            return [dict(p) for p in self._present.values()]
+
+    def wait_frame(self, after_seq: int, timeout: float) -> int:
+        with self._frame_cond:
+            self._frame_cond.wait_for(lambda: self.seq > after_seq or self._stop_event.is_set(), timeout)
+            return self.seq
+
+    def render(self) -> np.ndarray:
+        """Кадр с рамками и именами (или заглушка, если сигнала нет)."""
+        with self._frame_cond:
+            frame, items, n = self._frame, self._items, self._n_faces
+        if frame is None or not self.camera.connected:
+            return self.view
+        state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}" if self.analyzing
+                 else "ожидание движения")
+        header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}"
+        return annotate(frame, items, header)
+
+
+@dataclass
+class Stream:
+    id: str
+    spec: dict
+    source: Camera | PushSource
+    pipeline: StreamPipeline
+
+    def status(self) -> dict:
+        return {
+            "kind": self.spec["kind"],
+            "connected": bool(self.source.connected),
+            "camera_fps": round(float(self.source.fps), 1),
+            "analysis_fps": round(float(self.pipeline.proc_fps), 1),
+            "frame_ms": round(float(self.pipeline.analyze_ms)),
+            "analyzing": bool(self.pipeline.analyzing),
+        }
+
+
+class FaceService:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        cfg["display"]["show_window"] = False
+        self.analyzer = FaceAnalyzer(cfg["models"], cfg["quality"])
+        self.db = FaceDatabase(cfg["storage"]["dir"])
+        self.events = EventBus(cooldown=float(cfg["events"]["cooldown"]))
+        self.events.subscribe(console_handler)
+        if cfg["events"].get("log_file"):
+            self.events.subscribe(jsonl_handler(cfg["events"]["log_file"]))
+        self.streams: dict[str, Stream] = {}
+        self._lock = threading.RLock()
+        self._data_version = self._db_version()
+        self._settings_file = Path(cfg["storage"]["dir"]) / "settings.json"
+        saved = self._load_settings()
+        cfg.setdefault("motion", {"only": True})
+        if "remember_unknowns" in saved:
+            cfg["unknowns"]["enabled"] = bool(saved["remember_unknowns"])
+        if "motion_only" in saved:
+            cfg["motion"]["only"] = bool(saved["motion_only"])
+        purged = self.db.purge_unknowns(cfg["unknowns"]["keep_days"])
+        if purged:
+            logger.info("Удалены старые незнакомцы: %s", ", ".join(purged))
+
+    # ---------- переключатели (меняются из Home Assistant и переживают перезапуск) ----------
+
+    def _load_settings(self) -> dict:
+        try:
+            return json.loads(self._settings_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def settings(self) -> dict:
+        return {"remember_unknowns": bool(self.cfg["unknowns"]["enabled"]),
+                "motion_only": bool(self.cfg["motion"]["only"])}
+
+    def update_settings(self, changes: dict) -> dict:
+        for key in ("remember_unknowns", "motion_only"):
+            if key in changes and not isinstance(changes[key], bool):
+                raise ValueError(f"{key} должен быть true или false")
+        # cfg — общий словарь всех камер, изменения действуют сразу.
+        if "remember_unknowns" in changes:
+            self.cfg["unknowns"]["enabled"] = changes["remember_unknowns"]
+            logger.info("Запоминание незнакомцев %s", "включено" if changes["remember_unknowns"] else "выключено")
+        if "motion_only" in changes:
+            self.cfg["motion"]["only"] = changes["motion_only"]
+            logger.info("Анализ %s", "только при движении" if changes["motion_only"] else "каждого кадра")
+        self._settings_file.write_text(json.dumps(self.settings()), encoding="utf-8")
+        return self.settings()
+
+    # ---------- база ----------
+
+    def persons(self, with_photo: bool = True) -> list[dict]:
+        """Люди из базы. with_photo=False — без обращения к диску (для частой проверки изменений)."""
+        out = []
+        for p in self.db.list_persons():
+            item = {"id": p.id, "name": p.name, "is_unknown": p.is_unknown,
+                    "embeddings": p.n_embeddings, "last_seen": p.last_seen}
+            if with_photo:
+                photo = self.photo_path(p.id)
+                item["photo_ts"] = photo.stat().st_mtime if photo else None
+            out.append(item)
+        return out
+
+    def photo_path(self, person_id: int) -> Path | None:
+        """Фото для показа: лучший кадр незнакомца, иначе первое фото из добавленных, иначе последний ракурс."""
+        d = self.db.faces_dir / str(person_id)
+        if not d.is_dir():
+            return None
+        snapshot = d / "snapshot.jpg"
+        if snapshot.is_file():
+            return snapshot
+        for pattern, newest in (("enroll_*.jpg", False), ("auto_*.jpg", True)):
+            files = sorted(d.glob(pattern), reverse=newest)
+            if files:
+                return files[0]
+        return None
+
+    def _db_version(self) -> int:
+        # data_version меняется, когда в базу пишет другое соединение (например, CLI enroll / rename).
+        with self.db._lock:
+            return self.db._conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def sync_db(self) -> bool:
+        """Перечитать базу, если её изменили снаружи (команды face_engine). True — если изменилась."""
+        version = self._db_version()
+        if version == self._data_version:
+            return False
+        self._data_version = version
+        with self.db._lock:
+            self.db._reload()
+        logger.info("База изменена извне — перечитана: %s", self.db.stats())
+        return True
+
+    def purge(self) -> None:
+        self.db.purge_unknowns(self.cfg["unknowns"]["keep_days"])
+
+    def _person_dict(self, person) -> dict:
+        return {"id": person.id, "name": person.name, "is_unknown": person.is_unknown,
+                "embeddings": person.n_embeddings, "last_seen": person.last_seen}
+
+    def enroll(self, name: str, images: list[bytes]) -> dict:
+        """Добавить человека (или новые фото существующему) по снимкам. На каждом снимке берётся самое крупное лицо.
+        Если лицо совпадает с незнакомцем unknown_N — он переименовывается, чтобы не было двух записей."""
+        name = name.strip()
+        if not name:
+            raise ValueError("Имя не может быть пустым")
+        samples, skipped, duplicates = [], [], 0
+        for i, data in enumerate(images, 1):
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                skipped.append(f"снимок {i}: не изображение")
+                continue
+            faces = self.analyzer.analyze(img, only_usable=False)
+            if not faces:
+                skipped.append(f"снимок {i}: лицо не найдено")
+                continue
+            face = max(faces, key=lambda f: f.width)
+            if not face.usable:
+                skipped.append(f"снимок {i}: {face.reason}")
+                continue
+            if any(float(face.embedding @ s[0]) >= 0.97 for s in samples):
+                duplicates += 1
+                continue
+            samples.append((face.embedding, face.quality, face.crop))
+        if duplicates:
+            skipped.append(f"одинаковых снимков: {duplicates} (поворачивайте голову, чтобы ракурсы были разными)")
+        if not samples:
+            raise ValueError("Ни на одном снимке нет подходящего лица (" + "; ".join(skipped) + ")")
+
+        mean = np.mean([s[0] for s in samples], axis=0)
+        mean /= np.linalg.norm(mean)
+        existing = self.db.get(name)
+        match = self.db.search(mean, top_k=1)
+        person, merged_from = existing, None
+        if match and match[0].similarity >= self.cfg["recognition"]["known_threshold"] and (
+            existing is None or match[0].person_id != existing.id
+        ):
+            m = match[0]
+            if not m.is_unknown:
+                raise ValueError(f"Это лицо уже есть в базе как «{m.name}» (сходство {m.similarity:.2f})")
+            person = self.db.merge(m.name, name) if existing else self.db.rename(m.name, name)
+            merged_from = m.name
+        if person is None:
+            person = self.db.add_person(name)
+        for emb, quality, crop in samples:
+            self.db.add_embedding(person.id, emb, quality, "enroll", crop)
+        logger.info("Добавлено фото «%s»: %d, пропущено %d%s", name, len(samples), len(skipped),
+                    f" (объединён с {merged_from})" if merged_from else "")
+        return {"person": self._person_dict(self.db.get_by_id(person.id)), "added": len(samples),
+                "skipped": skipped, "merged_from": merged_from}
+
+    def rename(self, person_id: int, new_name: str) -> dict:
+        """Переименовать. Если имя уже занято — объединить с тем человеком."""
+        person = self.db.get_by_id(person_id)
+        if person is None:
+            raise KeyError("Человек не найден")
+        new_name = new_name.strip()
+        if not new_name:
+            raise ValueError("Имя не может быть пустым")
+        target = self.db.get(new_name)
+        if target is not None and target.id != person.id:
+            result = self.db.merge(person.name, new_name)
+        else:
+            result = self.db.rename(person.name, new_name) if new_name != person.name else person
+        return self._person_dict(result)
+
+    def delete_unknowns(self) -> int:
+        """Удалить всех незнакомцев unknown_N вместе с их фото. Возвращает, сколько удалено."""
+        unknowns = [p for p in self.db.list_persons() if p.is_unknown]
+        for p in unknowns:
+            self.db.delete(p.name)
+        logger.info("Удалены все незнакомцы: %d", len(unknowns))
+        return len(unknowns)
+
+    def wake(self, sid: str, seconds: float) -> bool:
+        stream = self.get(sid)
+        if stream is None:
+            return False
+        stream.pipeline.wake(seconds)
+        return True
+
+    def delete(self, person_id: int) -> None:
+        person = self.db.get_by_id(person_id)
+        if person is None:
+            raise KeyError("Человек не найден")
+        self.db.delete(person.name)
+
+    # ---------- камеры и потоки ----------
+
+    def server_cameras(self) -> list[dict]:
+        """Камеры из config.yaml движка, у которых задан источник. Адреса не отдаём — в них пароли."""
+        out = []
+        for c in self.cfg["cameras"]:
+            src = parse_source(c.get("source"))
+            if src is not None:
+                out.append({"name": c["name"], "type": "webcam" if isinstance(src, int) else "stream"})
+        return out
+
+    def _validate(self, spec: dict) -> dict:
+        sid = str(spec.get("id", ""))
+        if not STREAM_ID_RE.match(sid):
+            raise ValueError(f"Неверный id потока: {sid!r} (только a-z, 0-9, _)")
+        kind = spec.get("kind")
+        if kind == "server":
+            name = spec.get("camera")
+            if not any(c["name"] == name for c in self.server_cameras()):
+                raise ValueError(f"Камеры «{name}» нет в config.yaml (или у неё не задан source)")
+            return {"id": sid, "kind": kind, "camera": name}
+        if kind == "url":
+            url = str(spec.get("url", "")).strip()
+            if not url.lower().startswith(URL_SCHEMES):
+                raise ValueError(f"Поток {sid}: адрес должен начинаться с rtsp://, rtmp:// или http(s)://")
+            return {"id": sid, "kind": kind, "url": url, "rtsp_transport": spec.get("rtsp_transport", "tcp")}
+        if kind == "push":
+            return {"id": sid, "kind": kind}
+        raise ValueError(f"Поток {sid}: неизвестный вид {kind!r} (server, url, push)")
+
+    def _make_source(self, spec: dict):
+        if spec["kind"] == "push":
+            return PushSource(spec["id"])
+        if spec["kind"] == "url":
+            return Camera(spec["id"], spec["url"], spec["rtsp_transport"])
+        c = next(c for c in self.cfg["cameras"] if c["name"] == spec["camera"])
+        return Camera(spec["id"], parse_source(c["source"]), c.get("rtsp_transport", "tcp"), c.get("width"), c.get("height"))
+
+    def set_streams(self, specs: list[dict]) -> tuple[dict[str, dict], list[str]]:
+        """Привести набор работающих потоков к присланному: лишние остановить, новые запустить.
+        Ошибочные описания пропускаются (возвращаются в списке ошибок), остальные применяются."""
+        wanted, errors = {}, []
+        for raw in specs:
+            try:
+                spec = self._validate(raw)
+            except ValueError as e:
+                errors.append(str(e))
+                continue
+            wanted[spec["id"]] = spec
+        with self._lock:
+            for sid in list(self.streams):
+                if sid not in wanted or self.streams[sid].spec != wanted[sid]:
+                    self._stop_stream(sid)
+            for sid, spec in wanted.items():
+                if sid not in self.streams:
+                    self._start_stream(spec)
+            for e in errors:
+                logger.warning("Поток не запущен: %s", e)
+            return self.streams_status(), errors
+
+    def _start_stream(self, spec: dict) -> None:
+        source = self._make_source(spec)
+        pipeline = StreamPipeline(source, self.analyzer, self.db, self.events, self.cfg)
+        self.streams[spec["id"]] = Stream(spec["id"], spec, source, pipeline)
+        source.start()
+        pipeline.start()
+        where = spec.get("camera") or mask_source(spec.get("url", "кадры от Home Assistant"))
+        logger.info("Поток %s запущен: %s", spec["id"], where)
+
+    def _stop_stream(self, sid: str) -> None:
+        stream = self.streams.pop(sid)
+        stream.pipeline.stop()
+        stream.source.stop()
+        stream.pipeline.join(timeout=3)
+        logger.info("Поток %s остановлен", sid)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            for sid in list(self.streams):
+                self._stop_stream(sid)
+
+    def get(self, sid: str) -> Stream | None:
+        with self._lock:
+            return self.streams.get(sid)
+
+    def streams_status(self) -> dict[str, dict]:
+        with self._lock:
+            return {sid: s.status() for sid, s in self.streams.items()}
+
+    def presence(self, timeout: float) -> dict[str, list[dict]]:
+        with self._lock:
+            streams = list(self.streams.values())
+        return {s.id: s.pipeline.present(timeout) for s in streams}

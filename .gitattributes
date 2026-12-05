@@ -1,0 +1,7 @@
+# Скрипты запускаются на Linux — только LF, иначе sh падает на \r
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf

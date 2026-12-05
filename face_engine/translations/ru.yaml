@@ -1,0 +1,27 @@
+configuration:
+  install_integration:
+    name: Устанавливать интеграцию
+    description: При запуске копировать интеграцию face_engine в config/custom_components
+  model:
+    name: Модель
+    description: buffalo_l — точнее, buffalo_s — в 3–5 раз быстрее (для Raspberry Pi)
+  det_size:
+    name: Размер кадра для поиска лиц
+    description: 640 — видит мелкие лица, 320 — быстрее
+  process_fps:
+    name: Кадров в секунду на камеру
+  known_threshold:
+    name: Порог «узнан»
+    description: Сходство, начиная с которого лицо считается узнанным
+  unknown_threshold:
+    name: Порог «незнакомец»
+    description: Сходство, ниже которого человек считается незнакомцем
+  unknown_keep_days:
+    name: Сколько дней помнить незнакомцев
+  learning:
+    name: Дообучение
+    description: Добавлять новые ракурсы уверенно узнанным людям
+  save_snapshots:
+    name: Сохранять снимки событий
+  log_level:
+    name: Уровень журнала

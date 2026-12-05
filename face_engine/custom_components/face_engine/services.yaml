@@ -1,0 +1,15 @@
+analyze:
+  fields:
+    camera:
+      required: true
+      example: camera.domofon
+      selector:
+        entity:
+          domain: camera
+    duration:
+      default: 30
+      selector:
+        number:
+          min: 1
+          max: 600
+          unit_of_measurement: s

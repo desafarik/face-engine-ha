@@ -1,0 +1,27 @@
+configuration:
+  install_integration:
+    name: Install the integration
+    description: Copy the face_engine integration to config/custom_components on start
+  model:
+    name: Model
+    description: buffalo_l is more accurate, buffalo_s is 3-5x faster (for Raspberry Pi)
+  det_size:
+    name: Face detection size
+    description: 640 sees small faces, 320 is faster
+  process_fps:
+    name: Frames per second per camera
+  known_threshold:
+    name: Recognized threshold
+    description: Similarity at which a face counts as recognized
+  unknown_threshold:
+    name: Stranger threshold
+    description: Below this similarity the person counts as a stranger
+  unknown_keep_days:
+    name: Days to remember strangers
+  learning:
+    name: Learning
+    description: Add new angles to confidently recognized people
+  save_snapshots:
+    name: Save event snapshots
+  log_level:
+    name: Log level

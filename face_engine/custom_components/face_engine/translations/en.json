@@ -1,0 +1,225 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Connect to the Face Engine add-on",
+        "description": "Usually not needed: once the add-on starts, Home Assistant offers to connect it. The host and token are in the add-on log.",
+        "data": {
+          "host": "Add-on host",
+          "port": "Port",
+          "token": "Token"
+        },
+        "data_description": {
+          "host": "The add-on hostname from its log, or the IP of the machine running it",
+          "token": "From the add-on log (file /data/token)"
+        }
+      },
+      "reconfigure": {
+        "title": "Connect to the Face Engine add-on",
+        "data": {
+          "host": "Add-on host",
+          "port": "Port",
+          "token": "Token"
+        }
+      },
+      "hassio_confirm": {
+        "title": "Face Engine",
+        "description": "Connect the Face Engine face recognition add-on?"
+      }
+    },
+    "error": {
+      "cannot_connect": "The add-on does not respond. Is it running?",
+      "invalid_auth": "The add-on rejected the token"
+    },
+    "abort": {
+      "already_configured": "This add-on is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "People",
+        "menu_options": {
+          "add_photos": "Add a person from photos",
+          "add_camera": "Add a person from a camera",
+          "rename": "Rename (also a stranger)",
+          "delete": "Delete a person"
+        }
+      },
+      "add_photos": {
+        "title": "Add from photos",
+        "description": "Face large and well lit, frontal or half-profile. More varied photos give better recognition. Existing name: photos are added to it.",
+        "data": {
+          "name": "Name",
+          "photo_1": "Photo 1",
+          "photo_2": "Photo 2",
+          "photo_3": "Photo 3",
+          "photo_4": "Photo 4",
+          "photo_5": "Photo 5"
+        }
+      },
+      "add_camera": {
+        "title": "Add from a camera",
+        "description": "Stand in front of the camera and press Submit. Slowly turn your head while it records.",
+        "data": {
+          "name": "Name",
+          "camera": "Camera",
+          "seconds": "Duration"
+        }
+      },
+      "rename": {
+        "title": "Rename",
+        "description": "If the new name already exists the records are merged (this is how a stranger joins a known person).",
+        "data": {
+          "person": "Who",
+          "name": "New name"
+        }
+      },
+      "delete": {
+        "title": "Delete a person",
+        "description": "All photos and vectors are deleted. Rules with this person stop triggering.",
+        "data": {
+          "person": "Who",
+          "confirm": "Yes, delete"
+        }
+      }
+    },
+    "error": {
+      "enroll_failed": "Failed: {error}",
+      "rename_failed": "Failed: {error}",
+      "no_photos": "Upload at least one photo",
+      "camera_failed": "Could not get snapshots from the camera",
+      "not_confirmed": "Confirm the deletion"
+    },
+    "abort": {
+      "person_saved": "Saved: {name}, photos added: {added}{merged}. Skipped: {skipped}",
+      "person_renamed": "Renamed to {name}",
+      "person_deleted": "{name} deleted",
+      "no_people": "Nobody in the database yet",
+      "not_loaded": "The integration is not loaded: check that the add-on is running",
+      "cannot_connect": "The add-on does not respond"
+    }
+  },
+  "config_subentries": {
+    "rule": {
+      "initiate_flow": {
+        "user": "Add rule",
+        "reconfigure": "Edit rule"
+      },
+      "entry_type": "Recognition rule",
+      "step": {
+        "user": {
+          "title": "Recognition rule",
+          "description": "The binary sensor is on while any of the selected people is visible on the camera. People in the database: {persons}, recognition runs on: {device}.",
+          "data": {
+            "name": "Name",
+            "camera": "Camera",
+            "persons": "People",
+            "delay_off": "Off delay",
+            "video_mode": "Video source"
+          },
+          "data_description": {
+            "name": "Sensor name. Empty: built from the person and the camera",
+            "camera": "Any Home Assistant camera or your own rtsp://… address",
+            "persons": "The sensor turns on if any of them is in view. Add people via Configure on the integration page",
+            "delay_off": "Seconds to keep the sensor on after the person leaves the view"
+          }
+        },
+        "reconfigure": {
+          "title": "Recognition rule",
+          "description": "People in the database: {persons}, recognition runs on: {device}.",
+          "data": {
+            "name": "Name",
+            "camera": "Camera",
+            "persons": "People",
+            "delay_off": "Off delay",
+            "video_mode": "Video source"
+          },
+          "data_description": {
+            "camera": "Any Home Assistant camera or your own rtsp://… address",
+            "persons": "The sensor turns on if any of them is in view. Add people via Configure on the integration page",
+            "delay_off": "Seconds to keep the sensor on after the person leaves the view"
+          }
+        }
+      },
+      "error": {
+        "invalid_camera": "Pick a camera from the list or enter an rtsp://, rtmp:// or http(s):// address",
+        "no_persons": "Select at least one person"
+      },
+      "abort": {
+        "not_loaded": "The integration is not loaded: check that the add-on is running",
+        "cannot_connect": "The add-on does not respond"
+      }
+    }
+  },
+  "selector": {
+    "video_mode": {
+      "options": {
+        "auto": "Auto: the camera's video stream if it has one, otherwise snapshots",
+        "stream": "Video stream (the add-on connects to the camera itself, faster)",
+        "snapshots": "Snapshots through Home Assistant (2 per second)"
+      }
+    }
+  },
+  "entity": {
+    "camera": {
+      "recognition": {
+        "name": "Annotated"
+      }
+    },
+    "sensor": {
+      "people": {
+        "name": "In view"
+      },
+      "persons": {
+        "name": "People in database",
+        "state_attributes": {
+          "known": {
+            "name": "Known"
+          },
+          "strangers": {
+            "name": "Strangers"
+          },
+          "people": {
+            "name": "List"
+          }
+        }
+      }
+    },
+    "switch": {
+      "remember_unknowns": {
+        "name": "Remember strangers",
+        "state_attributes": {
+          "strangers_in_base": {
+            "name": "Strangers in database"
+          }
+        }
+      },
+      "motion_only": {
+        "name": "Analyze only on motion"
+      }
+    },
+    "button": {
+      "delete_unknowns": {
+        "name": "Delete all strangers"
+      }
+    }
+  },
+  "services": {
+    "analyze": {
+      "name": "Analyze now",
+      "description": "Run face recognition on every frame of the camera for the given time, even without motion. For example, when the doorbell rings.",
+      "fields": {
+        "camera": {
+          "name": "Camera",
+          "description": "A camera used in a Face Engine rule"
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "How many seconds to analyze"
+        }
+      }
+    }
+  }
+}
