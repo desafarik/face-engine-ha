@@ -114,6 +114,7 @@ class Hub:
                         await self.broadcast({"type": "presence", "stream": sid, "present": items})
                 self._presence = presence
                 status = self.service.streams_status()
+                self.service.visits.update(presence, {sid: st["night"] for sid, st in status.items()})
                 if self._status_key(status) != self._status_key(self._status):
                     await self.broadcast({"type": "streams", "streams": status})
                 self._status = status
@@ -217,6 +218,14 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     async def delete_unknowns(_request):
         count = await asyncio.to_thread(service.delete_unknowns)
         return web.json_response({"deleted": count})
+
+    async def stats(request):
+        try:
+            days = max(1, min(180, int(request.query.get("days", 1))))
+            person = int(request.query["person"]) if request.query.get("person") else None
+        except ValueError:
+            return web.json_response({"error": "days и person — числа"}, status=400)
+        return web.json_response(await asyncio.to_thread(service.visits.stats, days, person))
 
     async def merge_unknowns(_request):
         merged = await asyncio.to_thread(service.merge_duplicate_unknowns)
@@ -328,6 +337,7 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_post("/api/persons", add_person)
     app.router.add_post("/api/persons/delete_unknowns", delete_unknowns)
     app.router.add_post("/api/persons/merge_unknowns", merge_unknowns)
+    app.router.add_get("/api/stats", stats)
     app.router.add_get("/api/persons/sheet.jpg", persons_sheet)
     app.router.add_get(r"/api/persons/{pid:\d+}/photo.jpg", person_photo)
     app.router.add_post(r"/api/persons/{pid:\d+}/rename", rename_person)

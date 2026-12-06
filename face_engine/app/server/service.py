@@ -30,6 +30,8 @@ from face_engine.imgio import imread
 from face_engine.events import EventBus, console_handler, jsonl_handler
 from face_engine.pipeline import CameraPipeline
 
+from .visits import VisitLog
+
 logger = logging.getLogger(__name__)
 
 SHEET_TILE = 140      # px: размер фото одного человека на общей картинке
@@ -438,6 +440,7 @@ class FaceService:
         self.streams: dict[str, Stream] = {}
         self._lock = threading.RLock()
         self._data_version = self._db_version()
+        self.visits = VisitLog(self.db)
         self._settings_file = Path(cfg["storage"]["dir"]) / "settings.json"
         saved = self._load_settings()
         cfg.setdefault("motion", {"only": True})
@@ -550,6 +553,7 @@ class FaceService:
 
     def purge(self) -> None:
         self.db.purge_unknowns(self.cfg["unknowns"]["keep_days"])
+        self.visits.purge()
 
     def _person_dict(self, person) -> dict:
         return {"id": person.id, "name": person.name, "is_unknown": person.is_unknown,
@@ -779,6 +783,7 @@ class FaceService:
         with self._lock:
             for sid in list(self.streams):
                 self._stop_stream(sid)
+        self.visits.flush()
 
     def get(self, sid: str) -> Stream | None:
         with self._lock:

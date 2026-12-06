@@ -3,7 +3,18 @@
 
 const TEXTS = {
   ru: {
-    people: "Люди", cameras: "Камеры", settings: "Настройки",
+    people: "Люди", cameras: "Камеры", settings: "Настройки", stats: "Статистика",
+    today: "Сегодня", days7: "7 дней", days30: "30 дней",
+    visits: "Визитов", diffPeople: "Разных людей", atNight: "Ночью",
+    perHour: "Людей по часам суток", perHourToday: "Людей по часам (сегодня)", perDay: "Людей по дням",
+    whoHowMany: "Кто сколько раз", recentVisits: "Последние появления",
+    colName: "Кто", colVisits: "Визитов", colLast: "Последний раз", colUsual: "Обычно", colAvg: "В среднем в кадре",
+    noVisits: "За этот период никого не было.",
+    statsHint: "Визит — одно появление перед камерой. Если человек отошёл меньше чем на минуту и вернулся, это тот же визит.",
+    tipHour: (h, p, v) => `${h}: людей ${p}, визитов ${v}`, tipDay: (d, p, v) => `${d}: людей ${p}, визитов ${v}`,
+    sec: "с", min: "мин", hourShort: "ч", now: "сейчас",
+    personStats: (n, hours, avg) => `За 30 дней: визитов ${n}` + (n ? `, обычно в ${hours}, в среднем ${avg} в кадре` : ""),
+    tableView: "Показать таблицей", chartView: "Показать графиком", hour: "Час", day: "День",
     all: "Все", known: "Знакомые", strangers: "Незнакомцы", search: "Поиск по имени",
     add: "Добавить человека", mergeDup: "Склеить дубли", deleteStrangers: "Удалить всех незнакомцев",
     stranger: "незнакомец", angles: "ракурсов", seen: "видели", never: "ещё не видели", noPhoto: "нет фото",
@@ -39,7 +50,18 @@ const TEXTS = {
     error: "Ошибка",
   },
   en: {
-    people: "People", cameras: "Cameras", settings: "Settings",
+    people: "People", cameras: "Cameras", settings: "Settings", stats: "Statistics",
+    today: "Today", days7: "7 days", days30: "30 days",
+    visits: "Visits", diffPeople: "Different people", atNight: "At night",
+    perHour: "People by hour of day", perHourToday: "People by hour (today)", perDay: "People per day",
+    whoHowMany: "Who and how often", recentVisits: "Recent visits",
+    colName: "Who", colVisits: "Visits", colLast: "Last seen", colUsual: "Usually", colAvg: "Average time in view",
+    noVisits: "Nobody was seen in this period.",
+    statsHint: "A visit is one appearance in front of the camera. Leaving for less than a minute and coming back is the same visit.",
+    tipHour: (h, p, v) => `${h}: people ${p}, visits ${v}`, tipDay: (d, p, v) => `${d}: people ${p}, visits ${v}`,
+    sec: "s", min: "min", hourShort: "h", now: "now",
+    personStats: (n, hours, avg) => `Last 30 days: ${n} visits` + (n ? `, usually at ${hours}, on average ${avg} in view` : ""),
+    tableView: "Show as table", chartView: "Show as chart", hour: "Hour", day: "Day",
     all: "All", known: "Known", strangers: "Strangers", search: "Search by name",
     add: "Add person", mergeDup: "Merge duplicates", deleteStrangers: "Delete all strangers",
     stranger: "stranger", angles: "angles", seen: "seen", never: "not seen yet", noPhoto: "no photo",
@@ -146,6 +168,32 @@ const STYLE = `
   .dialog hr { border: none; border-top: 1px solid var(--divider-color); margin: 16px 0; }
   .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #323232; color: #fff; padding: 12px 18px;
            border-radius: 8px; z-index: 20; max-width: 90vw; font-size: 14px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile { background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 12px; padding: 12px 14px; }
+  .tile .v { font-size: 28px; font-weight: 500; line-height: 1.2; }
+  .tile .l { font-size: 13px; color: var(--secondary-text-color); }
+  .panelbox { background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 12px; padding: 14px 16px; margin-bottom: 16px; }
+  .panelbox h3 { margin: 0 0 10px; font-size: 16px; font-weight: 500; display: flex; align-items: center; gap: 8px; }
+  .panelbox h3 .grow { flex: 1; }
+  .linkbtn { background: none; border: none; color: var(--primary-color); cursor: pointer; font-size: 13px; padding: 0; }
+  .chart { position: relative; }
+  .chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+  .chart .bar { fill: var(--primary-color); }
+  .chart .hit:hover + .bar, .chart .bar.hover { opacity: .75; }
+  .chart .grid line { stroke: var(--divider-color); stroke-width: 1; }
+  .chart text { fill: var(--secondary-text-color); font-size: 11px; }
+  .tip { position: absolute; pointer-events: none; background: var(--card-background-color); color: var(--primary-text-color);
+         border: 1px solid var(--divider-color); border-radius: 8px; padding: 6px 10px; font-size: 13px; white-space: nowrap;
+         box-shadow: 0 2px 8px rgba(0,0,0,.25); transform: translate(-50%, -110%); display: none; z-index: 3; }
+  table.data { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.data th { text-align: left; font-weight: 500; color: var(--secondary-text-color); font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--divider-color); }
+  table.data td { padding: 8px; border-bottom: 1px solid var(--divider-color); }
+  table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.data tr.click { cursor: pointer; }
+  table.data tr.click:hover td { background: var(--secondary-background-color, rgba(127,127,127,.08)); }
+  .thumb { width: 28px; height: 28px; border-radius: 50%; background: #333 center / cover; display: inline-block; vertical-align: middle; margin-right: 8px; }
+  .tag { font-size: 11px; border-radius: 10px; padding: 1px 7px; border: 1px solid var(--divider-color); color: var(--secondary-text-color); margin-left: 6px; }
+  .scroll { overflow-x: auto; }
   @media (max-width: 500px) { .cams { grid-template-columns: 1fr; } main { padding: 10px; } }
 `;
 
@@ -174,6 +222,9 @@ class FaceEnginePanel extends HTMLElement {
     this._photos = new Map(); // "id:photo_ts" → objectURL
     this._editing = null;     // id камеры, у которой рисуют зону
     this._draft = null;       // [x1, y1, x2, y2] в долях
+    this._days = 1;           // период статистики
+    this._stats = null;
+    this._asTable = false;    // показать графики таблицей
   }
 
   set hass(hass) {
@@ -198,6 +249,7 @@ class FaceEnginePanel extends HTMLElement {
 
   disconnectedCallback() {
     this._stopVideos();
+    clearInterval(this._statsTimer);
     if (this._unsub) { this._unsub.then((u) => u && u()).catch(() => {}); this._unsub = null; }
   }
 
@@ -281,13 +333,14 @@ class FaceEnginePanel extends HTMLElement {
   _render() {
     const t = this.t, root = this.shadowRoot;
     const tabs = root.querySelector(".tabs");
-    tabs.innerHTML = ["people", "cameras", "settings"]
+    tabs.innerHTML = ["people", "cameras", "stats", "settings"]
       .map((id) => `<button class="tab ${this._tab === id ? "active" : ""}" data-tab="${id}">${t[id]}</button>`).join("");
     tabs.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
       if (this._tab === b.dataset.tab) return;
       this._tab = b.dataset.tab;
       this._editing = null;
       this._stopVideos();
+      clearInterval(this._statsTimer);
       root.querySelector("main").innerHTML = "";
       this._render();
     }));
@@ -309,6 +362,7 @@ class FaceEnginePanel extends HTMLElement {
     if (!this._data) { main.innerHTML = `<div class="banner">${t.notLoaded}</div>`; return; }
     if (this._tab === "people") this._renderPeople(main);
     else if (this._tab === "cameras") this._renderCameras(main);
+    else if (this._tab === "stats") this._renderStats(main);
     else this._renderSettings(main);
   }
 
@@ -414,6 +468,7 @@ class FaceEnginePanel extends HTMLElement {
       <h2>${esc(p.name)}${p.is_unknown ? ` <span class="muted">(${t.stranger})</span>` : ""}</h2>
       <div class="big"></div>
       <div class="muted">${p.embeddings} ${t.angles} · ${t.seen} ${this._ago(p.last_seen)}</div>
+      <div class="muted pstats" style="margin-top:4px"></div>
       <label>${t.newName}</label>
       <div class="line"><input type="text" class="name" value="${esc(p.is_unknown ? "" : p.name)}" placeholder="${esc(p.name)}">
         <button class="btn primary rename">${t.save}</button></div>
@@ -423,6 +478,12 @@ class FaceEnginePanel extends HTMLElement {
       <div class="muted" style="font-size:12px;margin-top:4px">${t.mergeHint}</div>` : ""}
       <div class="footer"><button class="btn danger del">${t.delete}</button><span style="flex:1"></span><button class="btn close">${t.close}</button></div>`);
     this._photoUrl(p).then((url) => { if (url) dlg.querySelector(".big").style.backgroundImage = `url(${url})`; });
+    this._ws("stats", { days: 30, person_id: p.id }).then((st) => {
+      const ps = st.persons[0];
+      dlg.querySelector(".pstats").textContent = ps
+        ? t.personStats(ps.visits, this._hourRange(ps.peak_hour), this._dur(ps.avg_seconds))
+        : t.personStats(0);
+    }).catch(() => {});
     const name = dlg.querySelector(".name");
     const rename = async () => {
       const value = name.value.trim();
@@ -648,6 +709,163 @@ class FaceEnginePanel extends HTMLElement {
       if (z && (z[2] - z[0] < 0.05 || z[3] - z[1] < 0.05)) this._draft = null; // случайный клик, а не прямоугольник
       const s = this._data.streams.find((x) => x.id === el.dataset.id);
       if (s) this._renderCamActions(el, s);
+    });
+  }
+
+  // ---------- статистика ----------
+
+  async _loadStats() {
+    try {
+      this._stats = await this._ws("stats", { days: this._days });
+    } catch (e) {
+      this._stats = { error: e.message || String(e) };
+    }
+    if (this._tab === "stats") this._renderStats(this.shadowRoot.querySelector("main"), true);
+  }
+
+  _dur(sec) {
+    const t = this.t;
+    return sec < 90 ? `${Math.round(sec)} ${t.sec}` : `${Math.round(sec / 60)} ${t.min}`;
+  }
+
+  _hourRange(h) {
+    const two = (n) => String(n).padStart(2, "0");
+    return `${two(h)}–${two((h + 1) % 24)} ${this.t.hourShort}`;
+  }
+
+  _time(ts) {
+    const d = new Date(ts * 1000), now = new Date();
+    const opts = { hour: "2-digit", minute: "2-digit" };
+    if (d.toDateString() !== now.toDateString()) Object.assign(opts, { day: "numeric", month: "short" });
+    return d.toLocaleString(this._hass.language || "ru", opts);
+  }
+
+  _renderStats(main, fresh = false) {
+    const t = this.t;
+    if (!main.querySelector(".statsroot")) {
+      main.innerHTML = `<div class="statsroot"><div class="banners"></div>
+        <div class="bar"><span class="periods"></span><span class="grow"></span>
+          <button class="linkbtn astable"></button></div>
+        <div class="statsbody muted">…</div></div>`;
+      main.querySelector(".astable").addEventListener("click", () => { this._asTable = !this._asTable; this._renderStats(main, true); });
+      clearInterval(this._statsTimer);
+      this._statsTimer = setInterval(() => this._tab === "stats" && this._loadStats(), 60000);
+      this._loadStats();
+    }
+    main.querySelector(".banners").innerHTML = this._banner();
+    const periods = main.querySelector(".periods");
+    periods.innerHTML = [[1, t.today], [7, t.days7], [30, t.days30]]
+      .map(([d, l]) => `<button class="btn ${this._days === d ? "on" : ""}" data-d="${d}">${l}</button>`).join(" ");
+    periods.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+      this._days = Number(b.dataset.d);
+      this._stats = null;
+      main.querySelector(".statsbody").textContent = "…";
+      this._renderStats(main);
+      this._loadStats();
+    }));
+    main.querySelector(".astable").textContent = this._asTable ? t.chartView : t.tableView;
+    if (!fresh) return; // кто в кадре меняется часто — тело статистики перерисовываем только по своим данным
+    const st = this._stats, body = main.querySelector(".statsbody");
+    if (!st) return;
+    if (st.error) { body.textContent = `${t.error}: ${st.error}`; return; }
+    body.className = "statsbody";
+    const T = st.totals;
+    const tiles = [[T.visits, t.visits], [T.people, t.diffPeople], [T.known, t.known], [T.strangers, t.strangers], [T.night_visits, t.atNight]];
+    const two = (n) => String(n).padStart(2, "0");
+    const hourItems = st.by_hour.map((b) => ({ label: two(b.hour), value: b.people,
+      tip: t.tipHour(this._hourRange(b.hour), b.people, b.visits) }));
+    const dayItems = st.by_day.map((b) => {
+      const d = new Date(`${b.date}T00:00:00`);
+      const label = d.toLocaleDateString(this._hass.language || "ru", { day: "numeric", month: "numeric" });
+      return { label, value: b.people, tip: t.tipDay(d.toLocaleDateString(this._hass.language || "ru", { weekday: "short", day: "numeric", month: "long" }), b.people, b.visits) };
+    });
+    const cam = (sid) => esc((st.cameras || {})[sid] || sid);
+    body.innerHTML = `
+      <div class="tiles">${tiles.map(([v, l]) => `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("")}</div>
+      ${T.visits ? `
+      <div class="panelbox"><h3>${this._days === 1 ? t.perHourToday : t.perHour}</h3>${this._chart(hourItems, 3, t.hour)}</div>
+      ${this._days > 1 ? `<div class="panelbox"><h3>${t.perDay}</h3>${this._chart(dayItems, this._days > 10 ? 5 : 1, t.day)}</div>` : ""}
+      <div class="panelbox"><h3>${t.whoHowMany}</h3><div class="scroll"><table class="data">
+        <tr><th>${t.colName}</th><th class="num">${t.colVisits}</th><th>${t.colLast}</th><th>${t.colUsual}</th><th class="num">${t.colAvg}</th></tr>
+        ${st.persons.map((p) => `<tr class="click" data-id="${p.person_id}">
+          <td><span class="thumb" data-photo="${p.person_id}"></span>${esc(p.name)}${p.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}</td>
+          <td class="num">${p.visits}</td><td>${this._time(p.last)}</td><td>${this._hourRange(p.peak_hour)}</td>
+          <td class="num">${this._dur(p.avg_seconds)}</td></tr>`).join("")}
+      </table></div></div>
+      <div class="panelbox"><h3>${t.recentVisits}</h3><div class="scroll"><table class="data">
+        ${st.recent.map((v) => `<tr><td>${this._time(v.start)}</td><td>${esc(v.name)}${v.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}</td>
+          <td class="muted">${cam(v.camera)}</td><td class="num">${v.ongoing ? t.now : this._dur(v.end - v.start)}</td>
+          <td class="muted">${v.night ? t.night : ""}</td></tr>`).join("")}
+      </table></div></div>` : `<div class="muted">${t.noVisits}</div>`}
+      <div class="muted" style="font-size:12px">${t.statsHint}</div>`;
+    this._wireChart(body);
+    body.querySelectorAll("tr.click").forEach((tr) => tr.addEventListener("click", () => {
+      const p = this._data.persons.find((x) => x.id === Number(tr.dataset.id));
+      if (p) this._personDialog(p);
+    }));
+    for (const p of st.persons) {
+      const person = this._data.persons.find((x) => x.id === p.person_id);
+      if (!person) continue;
+      this._photoUrl(person).then((url) => {
+        body.querySelectorAll(`.thumb[data-photo="${p.person_id}"]`).forEach((el) => { if (url) el.style.backgroundImage = `url(${url})`; });
+      });
+    }
+  }
+
+  // Столбчатая диаграмма одной величины (без легенды: что показано — в заголовке). Подсказка при наведении.
+  _chart(items, labelEvery, firstCol) {
+    if (this._asTable) {
+      return `<div class="scroll"><table class="data"><tr><th>${firstCol}</th><th class="num">${this.t.diffPeople}</th></tr>
+        ${items.map((i) => `<tr><td>${esc(i.tip.split(":")[0])}</td><td class="num">${i.value}</td></tr>`).join("")}</table></div>`;
+    }
+    const W = 720, H = 190, left = 28, bottom = 22, top = 8;
+    const max = Math.max(1, ...items.map((i) => i.value));
+    const step = Math.max(1, Math.ceil(max / 4));
+    const ymax = step * Math.ceil(max / step);
+    const plotW = W - left, plotH = H - bottom - top, slot = plotW / items.length;
+    const barW = Math.max(2, Math.min(28, slot - 2)); // промежуток 2 px между столбцами
+    const y = (v) => top + plotH - (v / ymax) * plotH;
+    let grid = "";
+    for (let v = 0; v <= ymax; v += step) {
+      grid += `<line x1="${left}" x2="${W}" y1="${y(v)}" y2="${y(v)}"></line><text x="${left - 6}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+    }
+    let bars = "", labels = "";
+    items.forEach((it, i) => {
+      const x = left + i * slot + (slot - barW) / 2, h = (it.value / ymax) * plotH, r = Math.min(4, barW / 2, h);
+      const yb = top + plotH;
+      const path = h > 0
+        ? `M${x},${yb} V${yb - h + r} Q${x},${yb - h} ${x + r},${yb - h} H${x + barW - r} Q${x + barW},${yb - h} ${x + barW},${yb - h + r} V${yb} Z`
+        : "";
+      bars += `<rect class="hit" x="${left + i * slot}" y="${top}" width="${slot}" height="${plotH}" fill="transparent" data-i="${i}"></rect>`;
+      if (path) bars += `<path class="bar" data-b="${i}" d="${path}"></path>`;
+      if (i % labelEvery === 0) labels += `<text x="${left + i * slot + slot / 2}" y="${H - 6}" text-anchor="middle">${esc(it.label)}</text>`;
+    });
+    const tips = esc(JSON.stringify(items.map((i) => i.tip)));
+    return `<div class="chart" data-tips="${tips}"><svg viewBox="0 0 ${W} ${H}" role="img">
+      <g class="grid">${grid}</g>${bars}${labels}</svg><div class="tip"></div></div>`;
+  }
+
+  _wireChart(root) {
+    root.querySelectorAll(".chart").forEach((chart) => {
+      const tips = JSON.parse(chart.dataset.tips || "[]"), tip = chart.querySelector(".tip");
+      chart.querySelectorAll(".hit").forEach((hit) => {
+        const i = Number(hit.dataset.i);
+        hit.addEventListener("pointerenter", () => {
+          const box = chart.getBoundingClientRect(), r = hit.getBoundingClientRect();
+          tip.textContent = tips[i];
+          tip.style.display = "block";
+          tip.style.left = `${Math.min(box.width - 60, Math.max(60, r.left - box.left + r.width / 2))}px`;
+          tip.style.top = `${r.top - box.top + 12}px`;
+          chart.querySelectorAll(".bar.hover").forEach((b) => b.classList.remove("hover"));
+          const bar = chart.querySelector(`.bar[data-b="${i}"]`);
+          if (bar) bar.classList.add("hover");
+        });
+        hit.addEventListener("pointerleave", () => {
+          tip.style.display = "none";
+          const bar = chart.querySelector(`.bar[data-b="${i}"]`);
+          if (bar) bar.classList.remove("hover");
+        });
+      });
     });
   }
 

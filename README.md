@@ -309,11 +309,11 @@ automation:
 
 ```bash
 mkdir -p /opt/face-engine/data && cd /opt/face-engine
-podman build --network host -t localhost/face-engine:1.5.1 ./face_engine
+podman build --network host -t localhost/face-engine:1.6.0 ./face_engine
 podman run -d --name face-engine --network host --restart unless-stopped \
   -v /opt/face-engine/data:/data -v homeassistant_config:/homeassistant \
   -e TZ=Europe/Moscow -e FACE_MODEL=buffalo_s -e FACE_DET_SIZE=480 -e FACE_PROCESS_FPS=1 \
-  localhost/face-engine:1.5.1
+  localhost/face-engine:1.6.0
 ```
 
 `homeassistant_config` — это том Podman, который у контейнера Home Assistant смонтирован как

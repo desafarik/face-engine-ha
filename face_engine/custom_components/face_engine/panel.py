@@ -45,7 +45,7 @@ async def async_register_panel(hass: HomeAssistant, version: str) -> None:
         require_admin=True,
     )
     for command in (ws_state, ws_subscribe, ws_rename, ws_merge, ws_delete, ws_delete_unknowns,
-                    ws_merge_duplicates, ws_settings, ws_set_zone, ws_add_photos, ws_add_from_camera):
+                    ws_merge_duplicates, ws_settings, ws_set_zone, ws_add_photos, ws_add_from_camera, ws_stats):
         websocket_api.async_register_command(hass, command)
 
 
@@ -197,6 +197,16 @@ async def ws_set_zone(hass, hub, msg):
             zone = None
     await hub.async_set_zone(msg["stream_id"], zone)
     return {"zone": zone}
+
+
+@_command("stats", {vol.Optional("days", default=1): vol.All(vol.Coerce(int), vol.Range(min=1, max=180)),
+                    vol.Optional("person_id"): int})
+async def ws_stats(hass, hub, msg):
+    """Статистика визитов: всего, по часам, по дням, по людям, последние появления."""
+    stats = await hub.api.stats(msg["days"], msg.get("person_id"))
+    labels = {sid: hub.stream_label(sid) for sid in hub.streams}
+    stats["cameras"] = labels
+    return stats
 
 
 @_command("add_photos", {vol.Required("name"): str, vol.Required("images"): [str]})

@@ -92,6 +92,10 @@ class FaceBridgeApi:
         query = f"?zone={zone}" if zone else ""
         return await self._request("GET", f"/api/streams/{stream_id}/zone.jpg{query}")
 
+    async def stats(self, days: int, person_id: int | None = None) -> dict:
+        query = f"?days={days}" + (f"&person={person_id}" if person_id is not None else "")
+        return await self._request("GET", f"/api/stats{query}", timeout=30)
+
     async def merge_unknowns(self) -> list[dict]:
         return (await self._request("POST", "/api/persons/merge_unknowns", timeout=60))["merged"]
 

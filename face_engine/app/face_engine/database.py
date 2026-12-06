@@ -180,6 +180,10 @@ class FaceDatabase:
                     )
                 shutil.rmtree(src_dir, ignore_errors=True)
             self._conn.execute("UPDATE embeddings SET person_id = ? WHERE person_id = ?", (b.id, a.id))
+            try:  # журнал визитов (его ведёт сервер дополнения) — история переходит к объединённому
+                self._conn.execute("UPDATE visits SET person_id = ? WHERE person_id = ?", (b.id, a.id))
+            except sqlite3.OperationalError:
+                pass
             self._conn.execute("DELETE FROM persons WHERE id = ?", (a.id,))
             self._conn.commit()
             self._reload()

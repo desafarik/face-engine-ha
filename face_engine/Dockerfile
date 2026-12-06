@@ -29,4 +29,4 @@ COPY custom_components /integration
 WORKDIR /app
 CMD ["python", "-m", "server"]
 
-LABEL io.hass.type="addon" io.hass.version="1.5.1"
+LABEL io.hass.type="addon" io.hass.version="1.6.0"
