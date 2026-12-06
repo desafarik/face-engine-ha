@@ -28,18 +28,19 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def _center_score(a: np.ndarray, b: np.ndarray) -> float:
-    """1 — центры совпадают, 0 — разнесены на ширину лица и больше."""
+def _center_score(a: np.ndarray, b: np.ndarray, reach: float = 1.0) -> float:
+    """1 — центры совпадают, 0 — разнесены на reach ширин лица и больше."""
     ca = np.array([(a[0] + a[2]) / 2, (a[1] + a[3]) / 2])
     cb = np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2])
     w = max(a[2] - a[0], b[2] - b[0], 1.0)
-    return max(0.0, 1.0 - float(np.linalg.norm(ca - cb)) / w)
+    return max(0.0, 1.0 - float(np.linalg.norm(ca - cb)) / (w * reach))
 
 
 class Tracker:
-    def __init__(self, max_age: float = 1.5, iou_threshold: float = 0.3):
+    def __init__(self, max_age: float = 1.5, iou_threshold: float = 0.3, reach: float = 1.0):
         self.max_age = max_age
         self.iou_threshold = iou_threshold
+        self.reach = reach  # на сколько ширин лица человек мог сдвинуться между кадрами
         self.tracks: list[Track] = []
 
     def update(self, boxes: list[np.ndarray], now: float) -> tuple[list[Track], list[Track]]:
@@ -51,7 +52,7 @@ class Tracker:
         for ti, t in enumerate(self.tracks):
             for bi, b in enumerate(boxes):
                 iou = _iou(t.bbox, b)
-                score = iou if iou >= self.iou_threshold else 0.5 * _center_score(t.bbox, b)
+                score = iou if iou >= self.iou_threshold else 0.5 * _center_score(t.bbox, b, self.reach)
                 if score > 0.15:
                     pairs.append((score, ti, bi))
         pairs.sort(reverse=True)

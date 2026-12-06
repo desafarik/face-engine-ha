@@ -86,6 +86,7 @@ MOTION_MIN_AREA = 0.004   # доля изменившихся точек кад�
 MOTION_HOLD = 4.0         # с: столько анализировать после последнего движения
 FACE_HOLD = 5.0           # с: столько анализировать после последнего найденного лица (человек стоит неподвижно)
 
+TRACK_MEMORY_FRAMES = 3.5  # сколько интервалов анализа лицо помнится без обнаружения (не меньше track_max_age)
 NIGHT_COLOR_SHARE = 0.01  # доля «цветных» точек, ниже которой кадр считается чёрно-белым (ИК-подсветка)
 NIGHT_SWITCH_AFTER = 10.0 # с: столько кадр должен оставаться ч/б (или цветным), чтобы переключить режим
 NIGHT_BLUR_FACTOR = 0.6   # ночью порог резкости мягче: картинка с ИК-подсветкой всегда менее чёткая
@@ -173,6 +174,11 @@ class StreamPipeline(CameraPipeline):
     def __init__(self, camera, analyzer, db, events, cfg):
         super().__init__(camera, analyzer, db, events, cfg)
         self._cfg = cfg  # общий словарь настроек: переключатель «только при движении» действует сразу
+        # При редком анализе (на приставке 1 кадр/с) между кадрами проходит секунда и больше: лицо
+        # должно «помниться» дольше, а человек успевает сдвинуться дальше. Иначе один кадр без
+        # найденного лица сбрасывает голосование, и надпись «определяю…» висит долго.
+        self.tracker.max_age = max(self.tracker.max_age, TRACK_MEMORY_FRAMES * self.period)
+        self.tracker.reach = max(1.0, 1.0 + self.period)
         self._gate = MotionGate()
         self._night = NightDetector()
         self.night = False
@@ -182,6 +188,9 @@ class StreamPipeline(CameraPipeline):
         self._last_face = 0.0
         self.analyzing = True
         self.analyze_ms = 0.0
+        self.analyze_fps = 0.0  # сколько кадров в секунду реально прошло через нейросети
+        self._fps_t0, self._fps_n = time.time(), 0
+        self._frame_ts = 0.0  # когда пришёл последний кадр от камеры
         self._present: dict[int, dict] = {}
         self._present_lock = threading.Lock()
         self._frame: np.ndarray | None = None
@@ -216,13 +225,20 @@ class StreamPipeline(CameraPipeline):
             return True
         return now < self._active_until or now < self._woken_until or now - self._last_face < FACE_HOLD
 
+    def _count_analysis(self, now: float, analyzed: bool) -> None:
+        self._fps_n += int(analyzed)
+        if now - self._fps_t0 >= 2.0:
+            self.analyze_fps, self._fps_t0, self._fps_n = self._fps_n / (now - self._fps_t0), now, 0
+
     def process(self, frame: np.ndarray) -> np.ndarray:
         now = time.time()
+        self._frame_ts = now
         self.night = self._night.update(frame, now)
         self.recognizer.night = self.night
         box = self._zone_box(frame)
         region = frame if box is None else frame[box[1]:box[3], box[0]:box[2]]
         self.analyzing = self._should_analyze(region, now)
+        self._count_analysis(now, self.analyzing)
         if not self.analyzing:  # пусто и тихо — нейросети не запускаем, только показываем кадр
             with self._frame_cond:
                 self._frame, self._items, self._n_faces = frame, [], 0
@@ -267,6 +283,14 @@ class StreamPipeline(CameraPipeline):
             self._frame_cond.notify_all()
         return self.view
 
+    def _fps_text(self) -> str:
+        """Камера — сколько кадров приходит (0 или «нет кадров» — камера зависла).
+        Анализ — сколько кадров успевают пройти через нейросети (меньше настройки — не хватает процессора)."""
+        age = time.time() - self._frame_ts
+        if age > 3:
+            return f"нет новых кадров {age:.0f} с"
+        return f"камера {self.camera.fps:.1f} к/с, анализ {self.analyze_fps:.1f} к/с"
+
     def zone_preview(self, zone) -> np.ndarray:
         """Последний кадр без разметки лиц — с сеткой и зоной (для настройки зоны в Home Assistant)."""
         with self._frame_cond:
@@ -297,7 +321,7 @@ class StreamPipeline(CameraPipeline):
         state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}" if self.analyzing
                  else "ожидание движения")
         night = " | ночь (ИК)" if self.night else ""
-        header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}{night}"
+        header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}{night} | {self._fps_text()}"
         box = self._zone_box(frame)
         if box is not None:  # зона анализа — жёлтая рамка, всё вне её затемнено
             shade = (frame * 0.45).astype(np.uint8)
@@ -353,7 +377,7 @@ class Stream:
             "kind": self.spec["kind"],
             "connected": bool(self.source.connected),
             "camera_fps": round(float(self.source.fps), 1),
-            "analysis_fps": round(float(self.pipeline.proc_fps), 1),
+            "analysis_fps": round(float(self.pipeline.analyze_fps), 1),
             "frame_ms": round(float(self.pipeline.analyze_ms)),
             "analyzing": bool(self.pipeline.analyzing),
             "night": bool(self.pipeline.night),
