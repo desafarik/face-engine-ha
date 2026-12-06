@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import re
 from typing import Any
 
 try:  # Home Assistant 2026+ использует probatio, более ранние — voluptuous (API совпадает)
@@ -10,7 +10,6 @@ try:  # Home Assistant 2026+ использует probatio, более ранн�
 except ImportError:  # pragma: no cover
     import voluptuous as vol
 
-from homeassistant.components.camera import async_get_image
 from homeassistant.components.file_upload import process_uploaded_file
 from homeassistant.config_entries import (
     ConfigEntry,
@@ -21,7 +20,6 @@ from homeassistant.config_entries import (
     OptionsFlow,
     SubentryFlowResult,
 )
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PORT, CONF_TOKEN
 from homeassistant.core import callback
@@ -53,7 +51,6 @@ from .const import (
     CONF_DELAY_OFF,
     CONF_PERSONS,
     CONF_VIDEO_MODE,
-    CONF_ZONES,
     DEFAULT_DELAY_OFF,
     DEFAULT_PORT,
     DOMAIN,
@@ -64,8 +61,18 @@ from .const import (
     VIDEO_SNAPSHOTS,
     VIDEO_STREAM,
 )
-from .hub import mask_url
-from .views import photo_link, zone_link
+from .hub import capture_frames, mask_url
+from .views import photo_link, sheet_link, zone_link
+
+
+def _natural_key(name: str) -> list:
+    """unknown_2 раньше unknown_10: числа в имени сравниваются как числа."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
+def _person_order(p: dict) -> tuple:
+    """Тот же порядок, что на общей картинке с фото: знакомые по алфавиту, потом незнакомцы по номеру."""
+    return bool(p["is_unknown"]), _natural_key(p["name"])
 
 
 def _percent() -> NumberSelector:
@@ -307,6 +314,14 @@ class PeopleOptionsFlow(OptionsFlow):
             return self._done("not_loaded")
         return self.async_show_menu(step_id="init", menu_options=["add_photos", "add_camera", "rename", "delete", "zone"])
 
+    def _sheet(self) -> str:
+        return f"![]({sheet_link(self.hass, self.config_entry.entry_id)})"
+
+    def _photo(self, person: dict) -> str:
+        if not person.get("photo_ts"):
+            return "_(фото нет)_"
+        return f"![{person['name']}]({photo_link(self.hass, self.config_entry.entry_id, person['id'])})"
+
     async def _persons(self) -> list[dict] | None:
         try:
             return await self._hub().api.persons()
@@ -318,7 +333,7 @@ class PeopleOptionsFlow(OptionsFlow):
         return SelectSelector(SelectSelectorConfig(
             options=[
                 SelectOptionDict(value=str(p["id"]), label=f"{p['name']} ({unknown})" if p["is_unknown"] else p["name"])
-                for p in sorted(persons, key=lambda p: (p["is_unknown"], p["name"].lower()))
+                for p in sorted(persons, key=_person_order)
             ],
             mode=SelectSelectorMode.DROPDOWN,
         ))
@@ -365,15 +380,7 @@ class PeopleOptionsFlow(OptionsFlow):
     async def async_step_add_camera(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors, placeholders = {}, {"error": ""}
         if user_input is not None:
-            images, loop = [], asyncio.get_running_loop()
-            end = loop.time() + float(user_input["seconds"])
-            while loop.time() < end:
-                started = loop.time()
-                try:
-                    images.append((await async_get_image(self.hass, user_input[CONF_CAMERA], timeout=10)).content)
-                except HomeAssistantError:
-                    pass
-                await asyncio.sleep(max(0.0, 0.7 - (loop.time() - started)))
+            images = await capture_frames(self.hass, user_input[CONF_CAMERA], float(user_input["seconds"]))
             if not images:
                 errors["base"] = "camera_failed"
             else:
@@ -405,7 +412,8 @@ class PeopleOptionsFlow(OptionsFlow):
             self._person = next((p for p in persons if p["id"] == pid), {"id": pid, "name": str(pid)})
             return await self.async_step_rename_name()
         schema = vol.Schema({vol.Required("person"): self._person_selector(persons)})
-        return self.async_show_form(step_id="rename", data_schema=schema)
+        return self.async_show_form(step_id="rename", data_schema=schema,
+                                    description_placeholders={"sheet": self._sheet()})
 
     async def async_step_rename_name(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         person = self._person
@@ -416,8 +424,7 @@ class PeopleOptionsFlow(OptionsFlow):
                 return self._done("person_renamed", name=result["name"])
             except BridgeError as err:
                 errors, error = {"base": "rename_failed"}, str(err).split(": ", 1)[-1]
-        photo = (f"![{person['name']}]({photo_link(self.hass, self.config_entry.entry_id, person['id'])})"
-                 if person.get("photo_ts") else "—")
+        photo = self._photo(person)
         return self.async_show_form(
             step_id="rename_name",
             data_schema=self.add_suggested_values_to_schema(
@@ -491,43 +498,42 @@ class PeopleOptionsFlow(OptionsFlow):
         )
 
     async def _save_zone(self, zone: list[float] | None) -> ConfigFlowResult:
-        zones = dict(self.config_entry.options.get(CONF_ZONES, {}))
-        if zone:
-            zones[self._stream] = zone
-        else:
-            zones.pop(self._stream, None)
+        await self._hub().async_set_zone(self._stream, zone)
         label = self._streams().get(self._stream, self._stream)
-        # Обновление настроек перезагрузит интеграцию; дополнение сменит зону без переподключения к камере.
-        self.hass.config_entries.async_update_entry(
-            self.config_entry, options={**self.config_entry.options, CONF_ZONES: zones}
-        )
         if not zone:
             return self._done("zone_cleared", camera=label)
         return self._done("zone_saved", camera=label, left=f"{zone[0] * 100:g}", top=f"{zone[1] * 100:g}",
                           right=f"{zone[2] * 100:g}", bottom=f"{zone[3] * 100:g}")
 
     async def async_step_delete(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Шаг 1: кого удалить (с общей картинкой всех лиц). Шаг 2 (delete_confirm): его фото и подтверждение."""
         persons = await self._persons()
         if persons is None:
             return self._done("cannot_connect")
         if not persons:
             return self._done("no_people")
+        if user_input is not None:
+            pid = int(user_input["person"])
+            self._person = next((p for p in persons if p["id"] == pid), {"id": pid, "name": str(pid)})
+            return await self.async_step_delete_confirm()
+        schema = vol.Schema({vol.Required("person"): self._person_selector(persons)})
+        return self.async_show_form(step_id="delete", data_schema=schema,
+                                    description_placeholders={"sheet": self._sheet()})
+
+    async def async_step_delete_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        person = self._person
         errors = {}
         if user_input is not None:
             if not user_input.get("confirm"):
                 errors["confirm"] = "not_confirmed"
             else:
-                pid = int(user_input["person"])
-                name = next((p["name"] for p in persons if p["id"] == pid), str(pid))
                 try:
-                    await self._hub().api.delete_person(pid)
+                    await self._hub().api.delete_person(person["id"])
                 except BridgeError:
                     return self._done("cannot_connect")
-                return self._done("person_deleted", name=name)
-        schema = vol.Schema({
-            vol.Required("person"): self._person_selector(persons),
-            vol.Required("confirm", default=False): BooleanSelector(),
-        })
+                return self._done("person_deleted", name=person["name"])
+        schema = vol.Schema({vol.Required("confirm", default=False): BooleanSelector()})
         return self.async_show_form(
-            step_id="delete", data_schema=self.add_suggested_values_to_schema(schema, user_input or {}), errors=errors
+            step_id="delete_confirm", data_schema=schema, errors=errors,
+            description_placeholders={"person": person["name"], "photo": self._photo(person)},
         )

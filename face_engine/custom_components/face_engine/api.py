@@ -58,6 +58,9 @@ class FaceBridgeApi:
     async def person_photo(self, person_id: int) -> bytes:
         return await self._request("GET", f"/api/persons/{person_id}/photo.jpg")
 
+    async def persons_sheet(self) -> bytes:
+        return await self._request("GET", "/api/persons/sheet.jpg", timeout=30)
+
     async def delete_unknowns(self) -> int:
         return (await self._request("POST", "/api/persons/delete_unknowns"))["deleted"]
 

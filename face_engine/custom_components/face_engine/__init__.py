@@ -13,10 +13,12 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.loader import async_get_integration
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import BridgeAuthError, BridgeError, FaceBridgeApi
 from .const import DOMAIN
+from .panel import async_register_panel
 from .views import register_views
 from .hub import FaceEngineHub, stream_id_for
 
@@ -57,6 +59,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     hass.services.async_register(DOMAIN, SERVICE_ANALYZE, analyze, schema=ANALYZE_SCHEMA)
     register_views(hass)
+    integration = await async_get_integration(hass, DOMAIN)
+    await async_register_panel(hass, str(integration.version))
     return True
 
 
@@ -81,6 +85,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: FaceEngineConfigEntry) -
 
 
 async def _async_reload(hass: HomeAssistant, entry: FaceEngineConfigEntry) -> None:
+    hub = getattr(entry, "runtime_data", None)
+    if hub is not None and hub.skip_reload:  # поменялась только зона — хаб уже отправил её в дополнение
+        hub.skip_reload = False
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

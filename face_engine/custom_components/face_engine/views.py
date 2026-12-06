@@ -1,4 +1,4 @@
-"""Картинки для окон настройки: фото человека (при переименовании) и кадр с сеткой (при выборе зоны).
+"""Картинки для окон настройки: фото людей (переименование, удаление) и кадр с сеткой (выбор зоны).
 
 Браузер не может передать токен в <img>, поэтому ссылки подписываются (authSig) и живут несколько минут.
 """
@@ -44,6 +44,19 @@ class PersonPhotoView(HomeAssistantView):
             raise web.HTTPNotFound from None
 
 
+class PersonsSheetView(HomeAssistantView):
+    url = "/api/face_engine/{entry_id}/people"
+    name = "api:face_engine:people"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entry_id: str) -> web.Response:
+        hub = _hub(request.app["hass"], entry_id)
+        try:
+            return _jpeg(await hub.api.persons_sheet())
+        except BridgeError:
+            raise web.HTTPNotFound from None
+
+
 class ZonePreviewView(HomeAssistantView):
     url = "/api/face_engine/{entry_id}/zone/{stream_id}"
     name = "api:face_engine:zone"
@@ -59,11 +72,16 @@ class ZonePreviewView(HomeAssistantView):
 
 def register_views(hass: HomeAssistant) -> None:
     hass.http.register_view(PersonPhotoView)
+    hass.http.register_view(PersonsSheetView)
     hass.http.register_view(ZonePreviewView)
 
 
 def photo_link(hass: HomeAssistant, entry_id: str, pid: int) -> str:
     return async_sign_path(hass, f"/api/face_engine/{entry_id}/photo/{pid}?t={int(time.time())}", LINK_LIFETIME)
+
+
+def sheet_link(hass: HomeAssistant, entry_id: str) -> str:
+    return async_sign_path(hass, f"/api/face_engine/{entry_id}/people?t={int(time.time())}", LINK_LIFETIME)
 
 
 def zone_link(hass: HomeAssistant, entry_id: str, stream_id: str, zone: list[float] | None) -> str:

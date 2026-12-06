@@ -48,6 +48,20 @@ def mask_url(url: str) -> str:
     return re.sub(r"\?.*$", "", re.sub(r"//[^/@]+@", "//", url))
 
 
+async def capture_frames(hass: HomeAssistant, entity_id: str, seconds: float) -> list[bytes]:
+    """Снимки с камеры Home Assistant в течение seconds секунд (примерно 1,4 в секунду) — для добавления человека."""
+    images, loop = [], asyncio.get_running_loop()
+    end = loop.time() + seconds
+    while loop.time() < end:
+        started = loop.time()
+        try:
+            images.append((await async_get_image(hass, entity_id, timeout=10)).content)
+        except HomeAssistantError:
+            pass
+        await asyncio.sleep(max(0.0, 0.7 - (loop.time() - started)))
+    return images
+
+
 def stream_id_for(camera: str) -> str:
     """Стабильный id потока в дополнении для значения «камера» из правила."""
     if camera.startswith(SERVER_CAMERA_PREFIX):
@@ -93,6 +107,7 @@ class FaceEngineHub:
         self._push_tasks: dict[str, asyncio.Task] = {}
         self._unresolved = False
         self._error_logged = False
+        self.skip_reload = False  # настройки изменены самим хабом (зона) — перезагрузка интеграции не нужна
 
     # ---------- потоки, нужные правилам ----------
 
@@ -345,6 +360,18 @@ class FaceEngineHub:
         for pid, rec in self.seen.items():
             if pid not in visible and rec["in_view"]:
                 rec.update(in_view=False, left=now)
+
+    async def async_set_zone(self, sid: str, zone: list[float] | None) -> None:
+        """Сохранить зону анализа камеры и сразу отправить её в дополнение (без перезагрузки интеграции)."""
+        zones = dict(self.entry.options.get(CONF_ZONES, {}))
+        if zone:
+            zones[sid] = [round(float(v), 4) for v in zone]
+        else:
+            zones.pop(sid, None)
+        if self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_ZONES: zones}):
+            self.skip_reload = True
+        await self._sync_streams()
+        self._notify()
 
     def _notify(self) -> None:
         async_dispatcher_send(self.hass, signal_update(self.entry.entry_id))

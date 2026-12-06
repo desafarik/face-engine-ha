@@ -204,6 +204,10 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
             return web.json_response({"error": str(e)}, status=400)
         return web.json_response(result)
 
+    async def persons_sheet(_request):
+        jpg = await asyncio.to_thread(service.persons_sheet)
+        return web.Response(body=jpg, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
     async def person_photo(request):
         path = await asyncio.to_thread(service.photo_path, int(request.match_info["pid"]))
         if path is None:
@@ -324,6 +328,7 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_post("/api/persons", add_person)
     app.router.add_post("/api/persons/delete_unknowns", delete_unknowns)
     app.router.add_post("/api/persons/merge_unknowns", merge_unknowns)
+    app.router.add_get("/api/persons/sheet.jpg", persons_sheet)
     app.router.add_get(r"/api/persons/{pid:\d+}/photo.jpg", person_photo)
     app.router.add_post(r"/api/persons/{pid:\d+}/rename", rename_person)
     app.router.add_delete(r"/api/persons/{pid:\d+}", delete_person)

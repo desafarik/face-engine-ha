@@ -71,17 +71,16 @@
       },
       "rename": {
         "title": "Rename",
-        "description": "Who to rename? The next step shows their photo.",
+        "description": "{sheet}\n\nWho to rename? The next step shows their photo.",
         "data": {
           "person": "Person"
         }
       },
       "delete": {
         "title": "Delete a person",
-        "description": "All photos and vectors are deleted. Rules with this person stop triggering.",
+        "description": "{sheet}\n\nWho to delete? The next step shows their photo and asks to confirm.",
         "data": {
-          "person": "Who",
-          "confirm": "Yes, delete"
+          "person": "Person"
         }
       },
       "rename_name": {
@@ -107,6 +106,13 @@
           "right": "Right edge",
           "bottom": "Bottom edge",
           "action": "Action"
+        }
+      },
+      "delete_confirm": {
+        "title": "Delete “{person}”?",
+        "description": "{photo}\n\nAll photos and vectors of “{person}” are deleted. Rules with them stop firing.",
+        "data": {
+          "confirm": "Yes, delete"
         }
       }
     },

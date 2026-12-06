@@ -19,16 +19,33 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw
 
 from face_engine.analyzer import FaceAnalyzer
 from face_engine.camera import Camera
 from face_engine.config import mask_source, parse_source
 from face_engine.database import FaceDatabase
-from face_engine.draw import annotate
+from face_engine.draw import _font, annotate
+from face_engine.imgio import imread
 from face_engine.events import EventBus, console_handler, jsonl_handler
 from face_engine.pipeline import CameraPipeline
 
 logger = logging.getLogger(__name__)
+
+SHEET_TILE = 140      # px: размер фото одного человека на общей картинке
+SHEET_COLUMNS = 6
+SHEET_MAX = 60        # больше людей на одну картинку не помещаем
+
+
+def natural_key(name: str) -> list:
+    """unknown_2 раньше unknown_10: числа в имени сравниваются как числа."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+
+def person_order(p: dict) -> tuple:
+    """Порядок людей в списках: сначала знакомые по алфавиту, потом незнакомцы по номеру."""
+    return bool(p["is_unknown"]), natural_key(p["name"])
+
 
 UNNAMED = -1  # незнакомец, когда запоминание незнакомцев (unknowns.enabled) выключено
 STREAM_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -448,6 +465,35 @@ class FaceService:
                 item["photo_ts"] = photo.stat().st_mtime if photo else None
             out.append(item)
         return out
+
+    def persons_sheet(self) -> bytes:
+        """Одна картинка с фото всех людей и подписями — чтобы в Home Assistant было видно, кто есть кто."""
+        people = sorted(self.persons(with_photo=False), key=person_order)[:SHEET_MAX]
+        cols = max(1, min(SHEET_COLUMNS, len(people)))
+        rows = max(1, -(-len(people) // cols))
+        label_h = 26
+        sheet = Image.new("RGB", (cols * SHEET_TILE, rows * (SHEET_TILE + label_h)), (32, 32, 32))
+        draw = ImageDraw.Draw(sheet)
+        font = _font(15)
+        for i, p in enumerate(people):
+            x, y = (i % cols) * SHEET_TILE, (i // cols) * (SHEET_TILE + label_h)
+            path = self.photo_path(p["id"])
+            img = imread(path) if path else None
+            if img is not None:
+                h, w = img.shape[:2]
+                side = min(h, w)  # квадрат из середины, чтобы лицо не сплющивалось
+                img = img[(h - side) // 2:(h - side) // 2 + side, (w - side) // 2:(w - side) // 2 + side]
+                img = cv2.resize(img, (SHEET_TILE - 4, SHEET_TILE - 4), interpolation=cv2.INTER_AREA)
+                sheet.paste(Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)), (x + 2, y + 2))
+            else:
+                draw.text((x + 40, y + SHEET_TILE // 2 - 8), "нет фото", font=font, fill=(150, 150, 150))
+            name = p["name"]
+            while draw.textlength(name, font=font) > SHEET_TILE - 8 and len(name) > 3:
+                name = name[:-2] + "…"
+            color = (255, 170, 60) if p["is_unknown"] else (120, 220, 100)
+            draw.text((x + 4, y + SHEET_TILE + 3), name, font=font, fill=color)
+        ok, buf = cv2.imencode(".jpg", cv2.cvtColor(np.asarray(sheet), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return buf.tobytes()
 
     def photo_path(self, person_id: int) -> Path | None:
         """Фото для показа: лучший кадр незнакомца, иначе первое фото из добавленных, иначе последний ракурс."""
