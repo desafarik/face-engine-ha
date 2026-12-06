@@ -114,7 +114,8 @@ class Hub:
                         await self.broadcast({"type": "presence", "stream": sid, "present": items})
                 self._presence = presence
                 status = self.service.streams_status()
-                self.service.visits.update(presence, {sid: st["night"] for sid, st in status.items()})
+                self.service.visits.update(presence, {sid: st["night"] for sid, st in status.items()},
+                                          tracks=self.service.track_logs(self.presence_timeout))
                 if self._status_key(status) != self._status_key(self._status):
                     await self.broadcast({"type": "streams", "streams": status})
                 self._status = status

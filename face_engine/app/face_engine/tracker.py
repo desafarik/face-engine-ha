@@ -17,6 +17,7 @@ class Track:
     last_seen: float
     id: int = field(default_factory=lambda: next(_ids))
     hits: int = 1
+    born: float = 0.0  # когда лицо впервые появилось
     identity: Any = None  # состояние распознавания (recognizer.Identity)
 
 
@@ -70,7 +71,7 @@ class Tracker:
         result = []
         for bi, b in enumerate(boxes):
             if bi not in assigned:
-                t = Track(bbox=b, last_seen=now)
+                t = Track(bbox=b, last_seen=now, born=now)
                 self.tracks.append(t)
                 assigned[bi] = t
             result.append(assigned[bi])

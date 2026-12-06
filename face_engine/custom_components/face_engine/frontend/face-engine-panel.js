@@ -5,12 +5,12 @@ const TEXTS = {
   ru: {
     people: "Люди", cameras: "Камеры", settings: "Настройки", stats: "Статистика",
     today: "Сегодня", days7: "7 дней", days30: "30 дней",
-    visits: "Визитов", diffPeople: "Разных людей", atNight: "Ночью",
+    visits: "Визитов", diffPeople: "Разных людей", atNight: "Ночью", unidentified: "Не опознаны", unidentifiedOne: "Не опознан",
     perHour: "Людей по часам суток", perHourToday: "Людей по часам (сегодня)", perDay: "Людей по дням",
     whoHowMany: "Кто сколько раз", recentVisits: "Последние появления",
     colName: "Кто", colVisits: "Визитов", colLast: "Последний раз", colUsual: "Обычно", colAvg: "В среднем в кадре",
     noVisits: "За этот период никого не было.",
-    statsHint: "Визит — одно появление перед камерой. Если человек отошёл меньше чем на минуту и вернулся, это тот же визит.",
+    statsHint: "Визит — одно появление перед камерой. Если человек отошёл меньше чем на минуту и вернулся, это тот же визит. «Не опознан» — лицо, которое так и не успели определить; если его потом узнали, оно считается визитом этого человека, а не отдельным.",
     tipHour: (h, p, v) => `${h}: людей ${p}, визитов ${v}`, tipDay: (d, p, v) => `${d}: людей ${p}, визитов ${v}`,
     sec: "с", min: "мин", hourShort: "ч", now: "сейчас",
     personStats: (n, hours, avg) => `За 30 дней: визитов ${n}` + (n ? `, обычно в ${hours}, в среднем ${avg} в кадре` : ""),
@@ -52,12 +52,12 @@ const TEXTS = {
   en: {
     people: "People", cameras: "Cameras", settings: "Settings", stats: "Statistics",
     today: "Today", days7: "7 days", days30: "30 days",
-    visits: "Visits", diffPeople: "Different people", atNight: "At night",
+    visits: "Visits", diffPeople: "Different people", atNight: "At night", unidentified: "Unidentified", unidentifiedOne: "Unidentified",
     perHour: "People by hour of day", perHourToday: "People by hour (today)", perDay: "People per day",
     whoHowMany: "Who and how often", recentVisits: "Recent visits",
     colName: "Who", colVisits: "Visits", colLast: "Last seen", colUsual: "Usually", colAvg: "Average time in view",
     noVisits: "Nobody was seen in this period.",
-    statsHint: "A visit is one appearance in front of the camera. Leaving for less than a minute and coming back is the same visit.",
+    statsHint: "A visit is one appearance in front of the camera. Leaving for less than a minute and coming back is the same visit. “Unidentified” is a face that was never recognized; once a face is recognized, it counts as that person's visit, not a separate one.",
     tipHour: (h, p, v) => `${h}: people ${p}, visits ${v}`, tipDay: (d, p, v) => `${d}: people ${p}, visits ${v}`,
     sec: "s", min: "min", hourShort: "h", now: "now",
     personStats: (n, hours, avg) => `Last 30 days: ${n} visits` + (n ? `, usually at ${hours}, on average ${avg} in view` : ""),
@@ -770,7 +770,7 @@ class FaceEnginePanel extends HTMLElement {
     if (st.error) { body.textContent = `${t.error}: ${st.error}`; return; }
     body.className = "statsbody";
     const T = st.totals;
-    const tiles = [[T.visits, t.visits], [T.people, t.diffPeople], [T.known, t.known], [T.strangers, t.strangers], [T.night_visits, t.atNight]];
+    const tiles = [[T.visits, t.visits], [T.people, t.diffPeople], [T.known, t.known], [T.strangers, t.strangers], [T.unidentified || 0, t.unidentified], [T.night_visits, t.atNight]];
     const two = (n) => String(n).padStart(2, "0");
     const hourItems = st.by_hour.map((b) => ({ label: two(b.hour), value: b.people,
       tip: t.tipHour(this._hourRange(b.hour), b.people, b.visits) }));
@@ -793,7 +793,7 @@ class FaceEnginePanel extends HTMLElement {
           <td class="num">${this._dur(p.avg_seconds)}</td></tr>`).join("")}
       </table></div></div>
       <div class="panelbox"><h3>${t.recentVisits}</h3><div class="scroll"><table class="data">
-        ${st.recent.map((v) => `<tr><td>${this._time(v.start)}</td><td>${esc(v.name)}${v.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}</td>
+        ${st.recent.map((v) => `<tr><td>${this._time(v.start)}</td><td>${v.pending ? `<span class="muted">${t.unidentifiedOne}</span>` : `${esc(v.name)}${v.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}`}</td>
           <td class="muted">${cam(v.camera)}</td><td class="num">${v.ongoing ? t.now : this._dur(v.end - v.start)}</td>
           <td class="muted">${v.night ? t.night : ""}</td></tr>`).join("")}
       </table></div></div>` : `<div class="muted">${t.noVisits}</div>`}

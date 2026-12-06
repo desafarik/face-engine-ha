@@ -2,6 +2,11 @@
 
 Визит — непрерывное присутствие человека перед камерой. Если человек пропал из кадра меньше чем
 на VISIT_GAP секунд и вернулся, это тот же визит. Визиты хранятся в той же базе faces.db.
+
+Лицо с надписью «определяю…» тоже считается. Если потом его опознали — это тот же визит этого человека,
+а не ещё один. Если так и не опознали — визит записывается как «Не опознан». Не опознанное лицо,
+мелькнувшее сразу до или сразу после опознанного на той же камере (трекер потерял и снова нашёл
+того же человека), отдельным визитом не считается.
 """
 
 from __future__ import annotations
@@ -17,6 +22,10 @@ logger = logging.getLogger(__name__)
 VISIT_GAP = 60.0        # с: отошёл и вернулся быстрее — тот же визит
 VISIT_KEEP_DAYS = 180   # старые визиты удаляются
 UNNAMED = -1            # незнакомец, когда запоминание незнакомцев выключено
+PENDING = -2            # лицо так и не опознали («определяю…»)
+PENDING_NAME = "Не опознан"
+ADJACENT_GAP = 10.0     # с: не опознанное лицо так близко по времени к опознанному — тот же человек
+TRACK_KEEP = 300.0      # с: сколько помнить, какое лицо кем оказалось
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS visits (
@@ -41,9 +50,13 @@ class VisitLog:
             db._conn.executescript(SCHEMA)
             db._conn.commit()
         self._open: dict[tuple[str, int], dict] = {}  # (камера, человек) → идущий визит
+        self._pending: dict[tuple[str, int], dict] = {}  # (камера, трек) → лицо «определяю…»
+        self._resolved: dict[tuple[str, int], dict] = {}  # (камера, трек) → кем оказалось и когда было видно
 
-    def update(self, presence: dict[str, list[dict]], nights: dict[str, bool], now: float | None = None) -> None:
-        """Вызывается несколько раз в секунду со списком, кто сейчас в кадре на каждой камере."""
+    def update(self, presence: dict[str, list[dict]], nights: dict[str, bool], now: float | None = None,
+               tracks: dict[str, list[dict]] | None = None) -> None:
+        """Вызывается несколько раз в секунду: кто сейчас в кадре на каждой камере (presence) и все лица
+        с треками, включая ещё не опознанные (tracks: person_id None — «определяю…»)."""
         now = now or time.time()
         for sid, items in presence.items():
             for p in items:
@@ -53,16 +66,66 @@ class VisitLog:
                     visit = self._open[key] = {"start": p.get("first_seen", now), "night": nights.get(sid, False)}
                 visit.update(last=p.get("last_seen", now), name=p["name"], is_unknown=bool(p["is_unknown"]))
                 visit["night"] = visit["night"] or nights.get(sid, False)
+        for sid, items in (tracks or {}).items():
+            night = nights.get(sid, False)
+            for t in items:
+                key = (sid, int(t["track"]))
+                if t["person_id"] is None:
+                    if key in self._resolved:
+                        continue
+                    v = self._pending.setdefault(key, {"start": t["first_seen"], "night": night})
+                    v["last"] = t["last_seen"]
+                    v["night"] = v["night"] or night
+                    continue
+                r = self._resolved.setdefault(key, {"person_id": int(t["person_id"]), "first": t["first_seen"]})
+                r["last"] = t["last_seen"]
+                own = self._pending.pop(key, None)  # «определяю…» стало именем — это тот же визит
+                if own is not None:
+                    self._extend(sid, int(t["person_id"]), own)
         for key in [k for k, v in self._open.items() if now - v["last"] > VISIT_GAP]:
             self._close(key)
+        for key in [k for k, v in self._pending.items() if now - v["last"] > VISIT_GAP]:
+            self._close_pending(key)
+        for key in [k for k, v in self._resolved.items() if now - v["last"] > TRACK_KEEP]:
+            del self._resolved[key]
+
+    def _extend(self, sid: str, pid: int, part: dict) -> None:
+        """Добавить к визиту человека время, когда его лицо было ещё «определяю…»."""
+        visit = self._open.get((sid, pid))
+        if visit is None:  # человек ещё не попал в presence — заводим визит сами
+            person = self.db.get_by_id(pid) if pid > 0 else None
+            visit = self._open[(sid, pid)] = {
+                "start": part["start"], "last": part["last"], "night": part["night"],
+                "name": person.name if person else "Неизвестный",
+                "is_unknown": person.is_unknown if person else True,
+            }
+        visit["start"] = min(visit["start"], part["start"])
+        visit["last"] = max(visit["last"], part["last"])
+        visit["night"] = visit["night"] or part["night"]
+
+    def _close_pending(self, key: tuple[str, int]) -> None:
+        """Лицо так и не опознали. Если рядом по времени на той же камере было опознанное лицо и они не
+        были в кадре одновременно — это тот же человек (трекер его потерял), отдельно не считаем."""
+        v = self._pending.pop(key)
+        for (sid, _tid), r in self._resolved.items():
+            if sid != key[0]:
+                continue
+            overlap = v["start"] <= r["last"] and r["first"] <= v["last"]
+            gap = max(r["first"] - v["last"], v["start"] - r["last"])
+            if not overlap and gap <= ADJACENT_GAP:
+                return
+        self._write(PENDING, PENDING_NAME, True, key[0], v["start"], v["last"], v["night"])
 
     def _close(self, key: tuple[str, int]) -> None:
         v = self._open.pop(key)
+        self._write(key[1], v["name"], v["is_unknown"], key[0], v["start"], v["last"], v["night"])
+
+    def _write(self, pid: int, name: str, is_unknown: bool, camera: str, start: float, end: float, night: bool) -> None:
         try:
             with self.db._lock:
                 self.db._conn.execute(
                     "INSERT INTO visits (person_id, name, is_unknown, camera, start, end, night) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (key[1], v["name"], int(v["is_unknown"]), key[0], v["start"], v["last"], int(v["night"])),
+                    (pid, name, int(is_unknown), camera, start, end, int(night)),
                 )
                 self.db._conn.commit()
         except sqlite3.Error:
@@ -72,6 +135,8 @@ class VisitLog:
         """Закрыть все идущие визиты (при остановке дополнения)."""
         for key in list(self._open):
             self._close(key)
+        for key in list(self._pending):
+            self._close_pending(key)
 
     def purge(self) -> None:
         with self.db._lock:
@@ -90,9 +155,12 @@ class VisitLog:
         for (sid, pid), v in self._open.items():  # идущие сейчас визиты тоже считаем
             visits.append({"person_id": pid, "name": v["name"], "is_unknown": v["is_unknown"], "camera": sid,
                            "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True})
+        for (sid, _tid), v in self._pending.items():
+            visits.append({"person_id": PENDING, "name": PENDING_NAME, "is_unknown": True, "camera": sid,
+                           "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True})
         # Имя — текущее из базы: unknown_3, которого потом назвали «Петя», в статистике тоже «Петя».
         for v in visits:
-            person = self.db.get_by_id(v["person_id"]) if v["person_id"] != UNNAMED else None
+            person = self.db.get_by_id(v["person_id"]) if v["person_id"] > 0 else None
             if person is not None:
                 v["name"], v["is_unknown"] = person.name, person.is_unknown
             v["is_unknown"] = bool(v["is_unknown"])
@@ -115,13 +183,13 @@ class VisitLog:
         people: dict[int | str, dict] = {}
         for i, v in enumerate(visits):
             ts = datetime.fromtimestamp(v["start"])
-            who = v["person_id"] if v["person_id"] != UNNAMED else f"anon{i}"  # безымянных не различить
+            who = v["person_id"] if v["person_id"] > 0 else f"anon{i}"  # безымянных не различить
             by_hour[ts.hour] += 1
             hour_people[ts.hour].add(who)
             if ts.date() in by_day:
                 by_day[ts.date()]["visits"] += 1
                 by_day[ts.date()]["people"].add(who)
-            if v["person_id"] == UNNAMED:
+            if v["person_id"] <= 0:
                 continue
             p = people.setdefault(v["person_id"], {
                 "person_id": v["person_id"], "name": v["name"], "is_unknown": v["is_unknown"],
@@ -144,8 +212,9 @@ class VisitLog:
             persons.append(p)
         persons.sort(key=lambda p: (-p["visits"], p["name"].lower()))
 
-        unique = {v["person_id"] if v["person_id"] != UNNAMED else f"anon{i}" for i, v in enumerate(visits)}
-        known = {v["person_id"] for v in visits if not v["is_unknown"] and v["person_id"] != UNNAMED}
+        unique = {v["person_id"] if v["person_id"] > 0 else f"anon{i}" for i, v in enumerate(visits)}
+        known = {v["person_id"] for v in visits if not v["is_unknown"] and v["person_id"] > 0}
+        unidentified = sum(1 for v in visits if v["person_id"] == PENDING)
         recent = sorted(visits, key=lambda v: v["start"], reverse=True)[:50]
         return {
             "days": days,
@@ -155,7 +224,8 @@ class VisitLog:
                 "visits": len(visits),
                 "people": len(unique),
                 "known": len(known),
-                "strangers": len(unique) - len(known),
+                "strangers": len(unique) - len(known) - unidentified,
+                "unidentified": unidentified,
                 "night_visits": sum(1 for v in visits if v["night"]),
             },
             "by_hour": [{"hour": h, "visits": by_hour[h], "people": len(hour_people[h])} for h in range(24)],
@@ -163,5 +233,5 @@ class VisitLog:
                        for d in day_keys],
             "persons": persons,
             "recent": [{k: v[k] for k in ("person_id", "name", "is_unknown", "camera", "start", "end", "night")}
-                       | {"ongoing": bool(v.get("ongoing"))} for v in recent],
+                       | {"ongoing": bool(v.get("ongoing")), "pending": v["person_id"] == PENDING} for v in recent],
         }

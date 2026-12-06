@@ -49,6 +49,7 @@ def person_order(p: dict) -> tuple:
     return bool(p["is_unknown"]), natural_key(p["name"])
 
 
+PENDING_MIN_HITS = 2  # лицо «определяю…» попадает в статистику, если видно хотя бы на 2 кадрах анализа
 UNNAMED = -1  # незнакомец, когда запоминание незнакомцев (unknowns.enabled) выключено
 STREAM_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 URL_SCHEMES = ("rtsp://", "rtsps://", "rtmp://", "http://", "https://")
@@ -216,6 +217,7 @@ class StreamPipeline(CameraPipeline):
         self._fps_t0, self._fps_n = time.time(), 0
         self._frame_ts = 0.0  # когда пришёл последний кадр от камеры
         self._present: dict[int, dict] = {}
+        self._tracks_log: dict[int, dict] = {}  # трек → кто это (None — ещё «определяю…»), для статистики
         self._present_lock = threading.Lock()
         self._frame: np.ndarray | None = None
         self._items: list[dict] = []
@@ -301,6 +303,14 @@ class StreamPipeline(CameraPipeline):
                     similarity=round(float(ident.similarity), 3),
                     last_seen=now,
                 )
+            for track in tracks:
+                ident = track.identity
+                resolved = ident is not None and ident.state in ("known", "unknown")
+                if not resolved and track.hits < PENDING_MIN_HITS:  # мелькнуло на одном кадре — не считаем
+                    continue
+                pid = (ident.person_id if ident.person_id is not None else UNNAMED) if resolved else None
+                self._tracks_log[track.id] = {"track": track.id, "first_seen": track.born or now,
+                                              "last_seen": now, "person_id": pid}
         self.analyze_ms = (time.time() - started) * 1000
         self._update_burst(tracks, now)
         with self._frame_cond:
@@ -348,6 +358,14 @@ class StreamPipeline(CameraPipeline):
             for pid in [pid for pid, p in self._present.items() if p["last_seen"] < cutoff]:
                 del self._present[pid]
             return [dict(p) for p in self._present.values()]
+
+    def track_log(self, timeout: float) -> list[dict]:
+        """Лица за последние timeout секунд, включая ещё не опознанные (для журнала визитов)."""
+        cutoff = time.time() - timeout
+        with self._present_lock:
+            for tid in [tid for tid, t in self._tracks_log.items() if t["last_seen"] < cutoff]:
+                del self._tracks_log[tid]
+            return [dict(t) for t in self._tracks_log.values()]
 
     def wait_frame(self, after_seq: int, timeout: float) -> int:
         with self._frame_cond:
@@ -797,3 +815,8 @@ class FaceService:
         with self._lock:
             streams = list(self.streams.values())
         return {s.id: s.pipeline.present(timeout) for s in streams}
+
+    def track_logs(self, timeout: float) -> dict[str, list[dict]]:
+        with self._lock:
+            streams = list(self.streams.values())
+        return {s.id: s.pipeline.track_log(timeout) for s in streams}
