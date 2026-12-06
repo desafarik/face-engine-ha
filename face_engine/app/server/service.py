@@ -103,6 +103,8 @@ MOTION_MIN_AREA = 0.004   # доля изменившихся точек кад�
 MOTION_HOLD = 4.0         # с: столько анализировать после последнего движения
 FACE_HOLD = 5.0           # с: столько анализировать после последнего найденного лица (человек стоит неподвижно)
 
+BURST_MAX_FPS = 4.0       # ускоренный режим: пока лицо «определяю…», анализировать до 4 кадров/с (сколько тянет процессор)
+BURST_MAX_SECONDS = 8.0   # но не дольше 8 с на одно лицо (например, человек стоит боком и лицо не годится для сравнения)
 TRACK_MEMORY_FRAMES = 3.5  # сколько интервалов анализа лицо помнится без обнаружения (не меньше track_max_age)
 NIGHT_COLOR_SHARE = 0.01  # доля «цветных» точек, ниже которой кадр считается чёрно-белым (ИК-подсветка)
 NIGHT_SWITCH_AFTER = 10.0 # с: столько кадр должен оставаться ч/б (или цветным), чтобы переключить режим
@@ -196,6 +198,9 @@ class StreamPipeline(CameraPipeline):
         # найденного лица сбрасывает голосование, и надпись «определяю…» висит долго.
         self.tracker.max_age = max(self.tracker.max_age, TRACK_MEMORY_FRAMES * self.period)
         self.tracker.reach = max(1.0, 1.0 + self.period)
+        self._base_period = self.period
+        self._burst_start: dict[int, float] = {}  # id трека → когда лицо появилось неопознанным
+        self.burst = False
         self._gate = MotionGate()
         self._night = NightDetector()
         self.night = False
@@ -257,6 +262,7 @@ class StreamPipeline(CameraPipeline):
         self.analyzing = self._should_analyze(region, now)
         self._count_analysis(now, self.analyzing)
         if not self.analyzing:  # пусто и тихо — нейросети не запускаем, только показываем кадр
+            self._set_burst(False)
             with self._frame_cond:
                 self._frame, self._items, self._n_faces = frame, [], 0
                 self.seq += 1
@@ -294,6 +300,7 @@ class StreamPipeline(CameraPipeline):
                     last_seen=now,
                 )
         self.analyze_ms = (time.time() - started) * 1000
+        self._update_burst(tracks, now)
         with self._frame_cond:
             self._frame, self._items, self._n_faces = frame, items, len(faces)
             self.seq += 1
@@ -316,6 +323,22 @@ class StreamPipeline(CameraPipeline):
             return self.view
         return draw_zone_grid(frame, zone)
 
+    def _update_burst(self, tracks: list, now: float) -> None:
+        """Пока в кадре есть неопознанное лицо — анализировать без пауз (не дольше BURST_MAX_SECONDS на лицо).
+        Когда все лица определены (знакомый или незнакомец) или их нет — обычная частота process_fps."""
+        alive = {t.id for t in self.tracker.tracks}
+        self._burst_start = {tid: ts for tid, ts in self._burst_start.items() if tid in alive}
+        burst = False
+        for t in tracks:
+            if t.identity is None or t.identity.state == "pending":
+                started = self._burst_start.setdefault(t.id, now)
+                burst = burst or now - started < BURST_MAX_SECONDS
+        self._set_burst(burst)
+
+    def _set_burst(self, on: bool) -> None:
+        self.burst = on
+        self.period = min(self._base_period, 1.0 / BURST_MAX_FPS) if on else self._base_period
+
     def present(self, timeout: float) -> list[dict]:
         """Кто был в кадре за последние timeout секунд."""
         cutoff = time.time() - timeout
@@ -335,7 +358,7 @@ class StreamPipeline(CameraPipeline):
             frame, items, n = self._frame, self._items, self._n_faces
         if frame is None or not self.camera.connected:
             return self.view
-        state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}" if self.analyzing
+        state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}{' | ускоренно' if self.burst else ''}" if self.analyzing
                  else "ожидание движения")
         night = " | ночь (ИК)" if self.night else ""
         header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}{night} | {self._fps_text()}"

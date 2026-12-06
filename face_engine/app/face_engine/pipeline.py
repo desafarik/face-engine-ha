@@ -48,13 +48,15 @@ class CameraPipeline(threading.Thread):
                 if not self.camera.connected:
                     self.view = placeholder(f"{self.camera.cam_name}: нет сигнала, переподключение…")
                 continue
-            next_t = time.time() + self.period
             start = time.time()
             try:
                 self.view = self.process(frame)
             except Exception:
                 logger.exception("[%s] Ошибка обработки кадра", self.camera.cam_name)
+                next_t = start + self.period
                 continue
+            # Интервал берётся после обработки: process() может его поменять (ускоренный режим).
+            next_t = start + self.period
             self.last_ms = (time.time() - start) * 1000
             self.frames_processed += 1
             n += 1

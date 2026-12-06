@@ -168,6 +168,15 @@ automation:
   Обычно это ночь, сильный поворот головы или мало фото у человека. Помогает добавить фото
   через «Добавить человека с камеры», в том числе ночью и в повороте.
 
+Пока в кадре есть лицо с надписью «определяю…», включается ускоренный режим: кадры
+анализируются подряд, без пауз, до 4 в секунду (сколько успевает процессор), но не дольше 8 секунд
+на одно лицо. В заголовке видео при этом написано «ускоренно». Как только лицо определено (знакомый
+или незнакомец), частота возвращается к `process_fps`. На приставке с анализом около 0,5 с на кадр
+имя появляется примерно через секунду вместо двух-трёх.
+
+Кадры не копятся в очередь: всегда анализируется самый свежий кадр с камеры, остальные
+пропускаются. Поэтому даже при нехватке процессора система не отстаёт от того, что происходит.
+
 Если на каком-то кадре лицо не нашлось, голосование не сбрасывается: лицо «помнится» 3,5
 интервала анализа (при 1 кадре/с — 3,5 секунды).
 
@@ -300,11 +309,11 @@ automation:
 
 ```bash
 mkdir -p /opt/face-engine/data && cd /opt/face-engine
-podman build --network host -t localhost/face-engine:1.5.0 ./face_engine
+podman build --network host -t localhost/face-engine:1.5.1 ./face_engine
 podman run -d --name face-engine --network host --restart unless-stopped \
   -v /opt/face-engine/data:/data -v homeassistant_config:/homeassistant \
   -e TZ=Europe/Moscow -e FACE_MODEL=buffalo_s -e FACE_DET_SIZE=480 -e FACE_PROCESS_FPS=1 \
-  localhost/face-engine:1.5.0
+  localhost/face-engine:1.5.1
 ```
 
 `homeassistant_config` — это том Podman, который у контейнера Home Assistant смонтирован как
