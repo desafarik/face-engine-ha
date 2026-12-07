@@ -1,5 +1,5 @@
 name: Face Engine
-version: "1.6.7"
+version: "1.6.8"
 slug: face_engine
 description: Локальное распознавание лиц для камер Home Assistant
 arch:

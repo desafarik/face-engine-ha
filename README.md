@@ -191,6 +191,11 @@ automation:
   знакомых (например, братьев), разница меньше отрыва (по умолчанию 0,04) — система не
   угадывает, а ждёт кадр получше. Под рамкой при этом написано «похож на двоих». 0 выключает
   проверку. Сходство с незнакомцами в отрыве не учитывается.
+- **Незнакомец при другом свете.** Если лицо уже 7 кадров «определяю…», а похоже оно только на
+  незнакомца, со сходством между порогами, это почти всегда тот же человек при другом освещении
+  (например, днём сохранён, а пришёл ночью под ИК-подсветкой). Система считает его тем же
+  незнакомцем и добавляет ему новый ракурс, чтобы в следующий раз узнать сразу. Знакомых так не
+  угадывает: если похож на знакомого, ждёт уверенного сходства.
 
 Пока в кадре есть лицо с надписью «определяю…», включается разбор записи. Кадры из зоны анализа
 (5 в секунду, не дольше 6 секунд) складываются в очередь и анализируются все по порядку, без пауз,
@@ -336,11 +341,11 @@ automation:
 
 ```bash
 mkdir -p /opt/face-engine/data && cd /opt/face-engine
-podman build --network host -t localhost/face-engine:1.6.7 ./face_engine
+podman build --network host -t localhost/face-engine:1.6.8 ./face_engine
 podman run -d --name face-engine --network host --restart unless-stopped \
   -v /opt/face-engine/data:/data -v homeassistant_config:/homeassistant \
   -e TZ=Europe/Moscow -e FACE_MODEL=buffalo_s -e FACE_DET_SIZE=480 -e FACE_PROCESS_FPS=1 \
-  localhost/face-engine:1.6.7
+  localhost/face-engine:1.6.8
 ```
 
 `homeassistant_config` — это том Podman, который у контейнера Home Assistant смонтирован как

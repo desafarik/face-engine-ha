@@ -41,6 +41,7 @@ class Identity:
     rival: tuple | None = None       # (id, сходство) второго знакомого, слишком близкого к первому
     saved_quality: float = -1.0  # качество кадра, сохранённого как фото незнакомца (snapshot.jpg)
     saved_at: float = 0.0
+    frames: int = 0  # сколько кадров трека сравнено с базой
 
 
 class Recognizer:
@@ -70,6 +71,7 @@ class Recognizer:
             ident.best_quality = face.quality
             ident.best_snapshot = expand_crop(frame, face.bbox)
         self._update_photo(ident, now)
+        ident.frames += 1
         ident.samples.append((face.quality, emb, face.crop))
         ident.samples = sorted(ident.samples, key=lambda s: s[0], reverse=True)[:10]
 
@@ -125,6 +127,24 @@ class Recognizer:
             self._new_unknown(ident, now)
         elif vote != UNCERTAIN:
             self._assign(ident, vote, [sim])
+        elif self._stranger_stalemate(ident, matches):
+            self._assign(ident, matches[0].person_id, [sim])
+            q, emb, crop = ident.samples[0]  # запомнить новый ракурс (например, ночной), чтобы в следующий раз узнать сразу
+            if self.unk["enabled"] and self.db.try_learn(matches[0].person_id, emb, q, self.learn["max_redundancy"],
+                                                         self.unk["max_embeddings"], crop):
+                logger.info("[%s] %s: добавлен новый ракурс (сходство %.2f)", self.camera, ident.name, sim)
+
+    def _stranger_stalemate(self, ident: Identity, matches: list) -> bool:
+        """Лицо уже долго «определяю…», а среднее лицо похоже (между порогами) только на незнакомца —
+        обычно это тот же незнакомец при другом свете (днём против ночной ИК-картинки). Новый незнакомец
+        был бы дублем, поэтому считаем его тем же. Знакомых так не угадываем: путать их хуже."""
+        if ident.frames < int(self.r["window"]) or not matches or not matches[0].is_unknown:
+            return False
+        if matches[0].similarity < self.r["unknown_threshold"]:
+            return False
+        second = matches[1] if len(matches) > 1 else None
+        margin = float(self.r.get("margin", 0.0))
+        return second is None or second.is_unknown or matches[0].similarity - second.similarity >= margin
 
     def _assign(self, ident: Identity, person_id: int, sims: list[float]) -> None:
         person = self.db.get_by_id(person_id)
