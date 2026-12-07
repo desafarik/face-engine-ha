@@ -439,6 +439,30 @@ class StreamPipeline(CameraPipeline):
             self._frame_cond.notify_all()
         return self.view
 
+    def _label(self, face, track) -> dict:
+        """Как у движка, но у лица «определяю…» под рамкой — почему: на кого похоже и сколько совпадений."""
+        item = super()._label(face, track)
+        ident = track.identity
+        if not face.usable or ident is None or ident.state != "pending" or ident.best_match is None:
+            return item
+        r = self._cfg["recognition"]
+        pid, sim = ident.best_match
+        need = int(r["confirm_frames"])
+        if sim >= r["known_threshold"]:
+            got = sum(1 for v, _ in ident.votes if v == pid)
+            person = self.recognizer.db.get_by_id(pid)
+            who = person.name if person else "?"
+            item["sub"] = f"{who} {sim:.2f}, совпадений {got} из {need}"
+        elif sim < r["unknown_threshold"]:
+            got = sum(1 for v, _ in ident.votes if v == -1)
+            item["sub"] = f"не похож ни на кого {sim:.2f}, {got} из {need}"
+        else:
+            person = self.recognizer.db.get_by_id(pid)
+            who = person.name if person else "?"
+            item["sub"] = (f"не уверен: {who} {sim:.2f} "
+                           f"(нужно ≥{r['known_threshold']:.2f} или <{r['unknown_threshold']:.2f})")
+        return item
+
     def _fps_text(self) -> str:
         """Камера — сколько кадров приходит (0 или «нет кадров» — камера зависла).
         Анализ — сколько кадров успевают пройти через нейросети (меньше настройки — не хватает процессора)."""
@@ -568,6 +592,17 @@ class Stream:
         }
 
 
+# Пороги, которые можно менять со страницы Face Engine: (раздел cfg, ключ) → (тип, мин, макс).
+THRESHOLDS = {
+    "known_threshold": ("recognition", float, 0.25, 0.80),    # сходство, с которого «это он»
+    "unknown_threshold": ("recognition", float, 0.05, 0.60),  # ниже — точно не из базы (незнакомец)
+    "confirm_frames": ("recognition", int, 1, 7),             # сколько совпадений из последних 7 кадров нужно
+    "min_face_size": ("quality", int, 20, 200),               # лицо мельче (px) не сравнивается
+    "min_blur": ("quality", float, 0, 200),                   # резкость ниже — «размыто», не сравнивается
+    "max_yaw": ("quality", int, 15, 90),                      # поворот головы больше — не сравнивается
+}
+
+
 class FaceService:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -589,6 +624,12 @@ class FaceService:
             cfg["unknowns"]["enabled"] = bool(saved["remember_unknowns"])
         if "motion_only" in saved:
             cfg["motion"]["only"] = bool(saved["motion_only"])
+        # Значения из настроек дополнения — «по умолчанию» для кнопки сброса на странице.
+        self._threshold_defaults = {k: cfg[sec][k] for k, (sec, *_rest) in THRESHOLDS.items()}
+        try:
+            self._apply_thresholds(saved.get("thresholds") or {})
+        except ValueError as e:
+            logger.warning("Сохранённые пороги не применены: %s", e)
         purged = self.db.purge_unknowns(cfg["unknowns"]["keep_days"])
         if purged:
             logger.info("Удалены старые незнакомцы: %s", ", ".join(purged))
@@ -601,14 +642,54 @@ class FaceService:
         except (OSError, ValueError):
             return {}
 
+    def thresholds(self) -> dict:
+        return {k: self.cfg[sec][k] for k, (sec, *_rest) in THRESHOLDS.items()}
+
+    def _apply_thresholds(self, changes: dict) -> None:
+        """Проверить и применить пороги. cfg — общий словарь всех камер: действуют сразу, без перезапуска."""
+        new = self.thresholds()
+        for key, value in changes.items():
+            if key not in THRESHOLDS:
+                raise ValueError(f"Неизвестный порог: {key}")
+            _sec, kind, lo, hi = THRESHOLDS[key]
+            try:
+                value = kind(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key}: нужно число") from None
+            if not lo <= value <= hi:
+                raise ValueError(f"{key}: от {lo} до {hi}")
+            new[key] = value
+        if new["unknown_threshold"] >= new["known_threshold"]:
+            raise ValueError("Порог «незнакомец» должен быть ниже порога «это он»")
+        for key, value in new.items():
+            self.cfg[THRESHOLDS[key][0]][key] = value
+
     def settings(self) -> dict:
         return {"remember_unknowns": bool(self.cfg["unknowns"]["enabled"]),
-                "motion_only": bool(self.cfg["motion"]["only"])}
+                "motion_only": bool(self.cfg["motion"]["only"]),
+                "thresholds": self.thresholds(),
+                "threshold_defaults": dict(self._threshold_defaults)}
+
+    def _save_settings(self) -> None:
+        saved = {"remember_unknowns": bool(self.cfg["unknowns"]["enabled"]),
+                 "motion_only": bool(self.cfg["motion"]["only"])}
+        changed = {k: v for k, v in self.thresholds().items() if v != self._threshold_defaults[k]}
+        if changed:  # только изменённые: остальные берутся из настроек дополнения
+            saved["thresholds"] = changed
+        self._settings_file.write_text(json.dumps(saved), encoding="utf-8")
 
     def update_settings(self, changes: dict) -> dict:
         for key in ("remember_unknowns", "motion_only"):
             if key in changes and not isinstance(changes[key], bool):
                 raise ValueError(f"{key} должен быть true или false")
+        if "thresholds" in changes:
+            wanted = changes["thresholds"]
+            if wanted == "default":  # сброс к значениям из настроек дополнения
+                wanted = dict(self._threshold_defaults)
+            if not isinstance(wanted, dict):
+                raise ValueError("thresholds: нужен словарь порогов")
+            self._apply_thresholds(wanted)
+            logger.info("Пороги: %s", ", ".join(f"{k}={v}" for k, v in self.thresholds().items()))
         # cfg — общий словарь всех камер, изменения действуют сразу.
         if "remember_unknowns" in changes:
             self.cfg["unknowns"]["enabled"] = changes["remember_unknowns"]
@@ -616,7 +697,7 @@ class FaceService:
         if "motion_only" in changes:
             self.cfg["motion"]["only"] = changes["motion_only"]
             logger.info("Анализ %s", "только при движении" if changes["motion_only"] else "каждого кадра")
-        self._settings_file.write_text(json.dumps(self.settings()), encoding="utf-8")
+        self._save_settings()
         return self.settings()
 
     # ---------- база ----------

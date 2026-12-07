@@ -52,6 +52,17 @@ const TEXTS = {
     motionOnly: "Анализировать только при движении",
     motionHint: "Пока в кадре ничего не меняется, нейросети не запускаются — приставка почти не нагружена.",
     addon: "Дополнение", version: "версия", device: "устройство", db: "В базе",
+    thTitle: "Пороги распознавания",
+    thHint: "Действуют сразу, без перезапуска. Под серой рамкой «определяю…» на видео написано, на кого похоже лицо и с каким сходством, — по этим числам удобно подбирать пороги.",
+    th: {
+      known_threshold: ["«Это он» — сходство от", "Выше — лицо засчитывается как этот человек. Меньше — узнаёт чаще, но может спутать похожих."],
+      unknown_threshold: ["«Незнакомец» — сходство ниже", "Ниже — точно никто из базы. Между двумя порогами система не уверена и ждёт."],
+      confirm_frames: ["Совпадений для решения", "Сколько кадров из последних 7 должны сойтись. Меньше — быстрее, но больше ошибок."],
+      min_face_size: ["Минимальный размер лица, px", "Лица мельче не сравниваются (под рамкой «не сравнивается: мелкое»)."],
+      min_blur: ["Минимальная резкость", "Размытее — не сравнивается. Ночью порог автоматически мягче в 0,6 раза."],
+      max_yaw: ["Максимальный поворот головы, °", "Сильнее повёрнутые лица не сравниваются."],
+    },
+    thDefault: "по умолчанию", thSave: "Сохранить пороги", thReset: "Сбросить", thSaved: "Пороги сохранены", thWasReset: "Пороги сброшены",
     error: "Ошибка",
   },
   en: {
@@ -104,6 +115,17 @@ const TEXTS = {
     motionOnly: "Analyse only on motion",
     motionHint: "While nothing changes in the frame, the neural networks do not run.",
     addon: "Add-on", version: "version", device: "device", db: "In database",
+    thTitle: "Recognition thresholds",
+    thHint: "Applied immediately, no restart. Under a grey “identifying…” box the video shows who the face resembles and how closely — handy for tuning.",
+    th: {
+      known_threshold: ["“It's them” — similarity from", "Above this a face counts as that person. Lower recognises more often but may confuse look-alikes."],
+      unknown_threshold: ["“Stranger” — similarity below", "Below this it's nobody in the database. Between the two the system is unsure and waits."],
+      confirm_frames: ["Matches to decide", "How many of the last 7 frames must agree. Fewer is faster but less reliable."],
+      min_face_size: ["Minimum face size, px", "Smaller faces are not compared."],
+      min_blur: ["Minimum sharpness", "Blurrier faces are not compared. At night the limit is 0.6× automatically."],
+      max_yaw: ["Maximum head turn, °", "Faces turned further are not compared."],
+    },
+    thDefault: "default", thSave: "Save thresholds", thReset: "Reset", thSaved: "Thresholds saved", thWasReset: "Thresholds reset",
     error: "Error",
   },
 };
@@ -160,6 +182,13 @@ const STYLE = `
          display: flex; gap: 16px; align-items: center; }
   .row .text { flex: 1; }
   .row .hint { font-size: 13px; color: var(--secondary-text-color); margin-top: 4px; }
+  .thresholds { flex-direction: column; align-items: stretch; }
+  .th { display: grid; grid-template-columns: 1fr 200px 56px; gap: 4px 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--divider-color); }
+  .th input[type=range] { width: 100%; accent-color: var(--primary-color); }
+  .th .val { font-variant-numeric: tabular-nums; text-align: right; font-weight: 500; }
+  .th .hint { grid-column: 1 / -1; margin-top: 0; }
+  .th.changed .val { color: var(--primary-color); }
+  @media (max-width: 560px) { .th { grid-template-columns: 1fr 56px; } .th input[type=range] { grid-column: 1 / -1; grid-row: 2; } }
   .switch { position: relative; width: 44px; height: 24px; flex: none; }
   .switch input { opacity: 0; width: 0; height: 0; }
   .switch span { position: absolute; inset: 0; background: var(--disabled-text-color, #888); border-radius: 12px; cursor: pointer; transition: .2s; }
@@ -226,6 +255,16 @@ const compareNatural = (a, b) => {
   }
   return ka.length - kb.length;
 };
+// Пороги: [мин, макс, шаг] — те же пределы, что проверяет дополнение.
+const TH_SPEC = {
+  known_threshold: [0.25, 0.8, 0.01],
+  unknown_threshold: [0.05, 0.6, 0.01],
+  confirm_frames: [1, 7, 1],
+  min_face_size: [20, 200, 5],
+  min_blur: [0, 200, 1],
+  max_yaw: [15, 90, 5],
+};
+
 const personOrder = (a, b) => (a.is_unknown - b.is_unknown) || compareNatural(a.name, b.name);
 
 class FaceEnginePanel extends HTMLElement {
@@ -948,9 +987,14 @@ class FaceEnginePanel extends HTMLElement {
   _renderSettings(main) {
     const t = this.t, d = this._data, st = d.settings || {};
     const known = d.persons.filter((p) => !p.is_unknown).length;
+    // Страница перечитывает данные при любом изменении (кто-то в кадре и т.п.) — не сбрасывать ползунки зря.
+    const key = JSON.stringify([st, d.version, d.device, d.connected, known, d.persons.length]);
+    if (key === this._settingsKey && main.querySelector(".settings")) return;
+    this._settingsKey = key;
     main.innerHTML = `${this._banner()}<div class="settings">
       ${this._switchRow("remember_unknowns", t.rememberStrangers, t.rememberHint, st.remember_unknowns)}
       ${this._switchRow("motion_only", t.motionOnly, t.motionHint, st.motion_only)}
+      ${st.thresholds ? this._thresholdsBox(st) : ""}
       <div class="row"><div class="text"><b>${t.addon}</b>
         <div class="hint">${t.version} ${esc(d.version || "?")} · ${t.device} ${esc(d.device || "?")} ·
           ${t.db}: ${known} ${t.known.toLowerCase()}, ${d.persons.length - known} ${t.strangers.toLowerCase()}</div></div></div>
@@ -959,6 +1003,38 @@ class FaceEnginePanel extends HTMLElement {
       input.disabled = true;
       this._run(this._ws("settings", { [input.dataset.key]: input.checked })).finally(() => { input.disabled = false; });
     }));
+    const box = main.querySelector(".thresholds");
+    if (!box) return;
+    const fmt = (key, v) => (TH_SPEC[key][2] < 1 ? Number(v).toFixed(2) : String(Math.round(v)));
+    box.querySelectorAll("input[type=range]").forEach((input) => input.addEventListener("input", () => {
+      const row = input.closest(".th");
+      row.querySelector(".val").textContent = fmt(input.dataset.key, input.value);
+      row.classList.toggle("changed", Number(input.value) !== Number(st.thresholds[input.dataset.key]));
+    }));
+    box.querySelector(".thsave").addEventListener("click", () => {
+      const values = {};
+      box.querySelectorAll("input[type=range]").forEach((i) => { values[i.dataset.key] = Number(i.value); });
+      this._run(this._ws("settings", { thresholds: values }), t.thSaved);
+    });
+    box.querySelector(".threset").addEventListener("click", () => {
+      this._run(this._ws("settings", { thresholds: "default" }), t.thWasReset);
+    });
+  }
+
+  _thresholdsBox(st) {
+    const t = this.t;
+    const rows = Object.keys(TH_SPEC).map((key) => {
+      const [min, max, step] = TH_SPEC[key], v = st.thresholds[key], def = (st.threshold_defaults || {})[key];
+      const fmt = (x) => (step < 1 ? Number(x).toFixed(2) : String(x));
+      return `<div class="th"><b>${t.th[key][0]}</b>
+        <input type="range" data-key="${key}" min="${min}" max="${max}" step="${step}" value="${v}" aria-label="${t.th[key][0]}">
+        <span class="val">${fmt(v)}</span>
+        <div class="hint">${t.th[key][1]}${def !== undefined ? ` ${t.thDefault}: ${fmt(def)}.` : ""}</div></div>`;
+    }).join("");
+    return `<div class="row thresholds"><div class="text"><b>${t.thTitle}</b><div class="hint">${t.thHint}</div></div>
+      ${rows}
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary thsave">${t.thSave}</button>
+        <button class="btn threset">${t.thReset}</button></div></div>`;
   }
 
   _switchRow(key, title, hint, on) {

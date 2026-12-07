@@ -35,6 +35,7 @@ class Identity:
     best_snapshot: np.ndarray | None = None
     last_learn: float = 0.0
     last_touch: float = 0.0
+    best_match: tuple | None = None  # (id, сходство) самого похожего из базы на последнем кадре — для подписи
     saved_quality: float = -1.0  # качество кадра, сохранённого как фото незнакомца (snapshot.jpg)
     saved_at: float = 0.0
 
@@ -71,6 +72,7 @@ class Recognizer:
 
         matches = self.db.search(emb, top_k=1)
         sim = matches[0].similarity if matches else -1.0
+        ident.best_match = (matches[0].person_id, float(sim)) if matches else None
         if matches and sim >= self.r["known_threshold"]:
             vote = matches[0].person_id
         elif sim < self.r["unknown_threshold"]:

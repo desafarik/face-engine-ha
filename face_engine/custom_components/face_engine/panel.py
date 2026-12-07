@@ -177,9 +177,11 @@ async def ws_merge_duplicates(hass, hub, msg):
     return {"merged": await hub.api.merge_unknowns()}
 
 
-@_command("settings", {vol.Optional("remember_unknowns"): bool, vol.Optional("motion_only"): bool})
+@_command("settings", {vol.Optional("remember_unknowns"): bool, vol.Optional("motion_only"): bool,
+                       # пороги: {ключ: число} или "default" — сброс к настройкам дополнения
+                       vol.Optional("thresholds"): vol.Any("default", {str: vol.Coerce(float)})})
 async def ws_settings(hass, hub, msg):
-    changes = {k: msg[k] for k in ("remember_unknowns", "motion_only") if k in msg}
+    changes = {k: msg[k] for k in ("remember_unknowns", "motion_only", "thresholds") if k in msg}
     hub.settings = await hub.api.set_settings(**changes)
     return hub.settings
 
