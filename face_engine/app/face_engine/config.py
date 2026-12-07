@@ -35,6 +35,7 @@ DEFAULTS: dict[str, Any] = {
         "known_threshold": 0.42,
         "unknown_threshold": 0.28,
         "confirm_frames": 3,
+        "margin": 0.04,  # два знакомых ближе друг к другу по сходству — не решать (не путать похожих)
         "window": 7,
         "track_max_age": 1.5,
     },

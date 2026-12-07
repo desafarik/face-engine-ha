@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 UNCERTAIN = 0  # сходство между порогами — голос не засчитывается
 UNKNOWN = -1  # точно никто из базы
+AGG_FRAMES = 5  # «усреднённое лицо» — из стольких лучших кадров трека
 
 
 @dataclass
@@ -36,6 +37,8 @@ class Identity:
     last_learn: float = 0.0
     last_touch: float = 0.0
     best_match: tuple | None = None  # (id, сходство) самого похожего из базы на последнем кадре — для подписи
+    agg_match: tuple | None = None   # то же для «усреднённого лица» по лучшим кадрам трека
+    rival: tuple | None = None       # (id, сходство) второго знакомого, слишком близкого к первому
     saved_quality: float = -1.0  # качество кадра, сохранённого как фото незнакомца (snapshot.jpg)
     saved_at: float = 0.0
 
@@ -70,18 +73,14 @@ class Recognizer:
         ident.samples.append((face.quality, emb, face.crop))
         ident.samples = sorted(ident.samples, key=lambda s: s[0], reverse=True)[:10]
 
-        matches = self.db.search(emb, top_k=1)
-        sim = matches[0].similarity if matches else -1.0
-        ident.best_match = (matches[0].person_id, float(sim)) if matches else None
-        if matches and sim >= self.r["known_threshold"]:
-            vote = matches[0].person_id
-        elif sim < self.r["unknown_threshold"]:
-            vote = UNKNOWN
-        else:
-            vote = UNCERTAIN
+        matches = self.db.search(emb, top_k=2)
+        ident.best_match = (matches[0].person_id, matches[0].similarity) if matches else None
+        vote, sim = self._classify(matches, ident)
         ident.votes.append((vote, sim))
 
         self._decide(ident, now)
+        if ident.state == "pending":
+            self._decide_by_average(ident, now)
 
         if ident.person_id is not None and vote == ident.person_id:
             ident.similarity = 0.7 * ident.similarity + 0.3 * sim if ident.similarity else sim
@@ -90,6 +89,51 @@ class Recognizer:
                 self.db.touch(ident.person_id)
                 ident.last_touch = now
         return ident
+
+    def _classify(self, matches: list, ident: Identity) -> tuple[int, float]:
+        """Голос кадра: id человека, UNKNOWN или UNCERTAIN. Если два знакомых почти одинаково похожи
+        (разница меньше margin) — не голосовать ни за кого: так не путаются похожие люди."""
+        if not matches:
+            return UNKNOWN, -1.0
+        best, sim = matches[0], matches[0].similarity
+        if sim >= self.r["known_threshold"]:
+            second = matches[1] if len(matches) > 1 else None
+            margin = float(self.r.get("margin", 0.0))
+            if (second is not None and not best.is_unknown and not second.is_unknown
+                    and sim - second.similarity < margin):
+                ident.rival = (second.person_id, second.similarity)
+                return UNCERTAIN, sim
+            ident.rival = None
+            return best.person_id, sim
+        ident.rival = None
+        return (UNKNOWN if sim < self.r["unknown_threshold"] else UNCERTAIN), sim
+
+    def _decide_by_average(self, ident: Identity, now: float) -> None:
+        """Пока голосование по отдельным кадрам не решило — сравнить «усреднённое лицо» лучших кадров
+        трека. Шум сжатия и размытие на разных кадрах разный и при усреднении гасится, сходство с
+        настоящим человеком обычно выше, чем у отдельного кадра."""
+        need = int(self.r["confirm_frames"])
+        if len(ident.samples) < max(2, need):
+            return
+        best = [e for _q, e, _c in ident.samples[:AGG_FRAMES]]
+        agg = np.mean(best, axis=0)
+        agg = (agg / (np.linalg.norm(agg) + 1e-12)).astype(np.float32)
+        matches = self.db.search(agg, top_k=2)
+        ident.agg_match = (matches[0].person_id, matches[0].similarity) if matches else None
+        vote, sim = self._classify(matches, ident)
+        if vote == UNKNOWN:
+            self._new_unknown(ident, now)
+        elif vote != UNCERTAIN:
+            self._assign(ident, vote, [sim])
+
+    def _assign(self, ident: Identity, person_id: int, sims: list[float]) -> None:
+        person = self.db.get_by_id(person_id)
+        if person is None:  # удалён из базы на лету
+            return
+        ident.person_id, ident.name = person.id, person.name
+        ident.similarity = float(np.mean(sims))
+        ident.state = "unknown" if person.is_unknown else "known"
+        self._emit("unknown_seen" if person.is_unknown else "recognized", ident)
 
     def _decide(self, ident: Identity, now: float) -> None:
         counts = Counter(v for v, _ in ident.votes if v != UNCERTAIN)
@@ -106,14 +150,7 @@ class Recognizer:
 
         if vote == ident.person_id:
             return
-        person = self.db.get_by_id(vote)
-        if person is None:  # удалён из базы на лету
-            return
-        sims = [s for v, s in ident.votes if v == vote]
-        ident.person_id, ident.name = person.id, person.name
-        ident.similarity = float(np.mean(sims))
-        ident.state = "unknown" if person.is_unknown else "known"
-        self._emit("unknown_seen" if person.is_unknown else "recognized", ident)
+        self._assign(ident, vote, [s for v, s in ident.votes if v == vote])
 
     def _new_unknown(self, ident: Identity, now: float) -> None:
         ident.state = "unknown"

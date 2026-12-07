@@ -446,9 +446,13 @@ class StreamPipeline(CameraPipeline):
         if not face.usable or ident is None or ident.state != "pending" or ident.best_match is None:
             return item
         r = self._cfg["recognition"]
-        pid, sim = ident.best_match
+        pid, sim = ident.agg_match or ident.best_match  # «усреднённое лицо», если уже есть
         need = int(r["confirm_frames"])
-        if sim >= r["known_threshold"]:
+        if ident.rival is not None:
+            a, b = self.recognizer.db.get_by_id(pid), self.recognizer.db.get_by_id(ident.rival[0])
+            item["sub"] = (f"похож на двоих: {a.name if a else '?'} {sim:.2f} / "
+                           f"{b.name if b else '?'} {ident.rival[1]:.2f}")
+        elif sim >= r["known_threshold"]:
             got = sum(1 for v, _ in ident.votes if v == pid)
             person = self.recognizer.db.get_by_id(pid)
             who = person.name if person else "?"
@@ -597,6 +601,7 @@ THRESHOLDS = {
     "known_threshold": ("recognition", float, 0.25, 0.80),    # сходство, с которого «это он»
     "unknown_threshold": ("recognition", float, 0.05, 0.60),  # ниже — точно не из базы (незнакомец)
     "confirm_frames": ("recognition", int, 1, 7),             # сколько совпадений из последних 7 кадров нужно
+    "margin": ("recognition", float, 0.0, 0.2),               # отрыв от второго похожего знакомого
     "min_face_size": ("quality", int, 20, 200),               # лицо мельче (px) не сравнивается
     "min_blur": ("quality", float, 0, 200),                   # резкость ниже — «размыто», не сравнивается
     "max_yaw": ("quality", int, 15, 90),                      # поворот головы больше — не сравнивается
