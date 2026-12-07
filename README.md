@@ -63,7 +63,8 @@ home assistant/
 - **Люди.** Карточки с фото всех знакомых и незнакомцев `unknown_N`: сколько ракурсов, когда
   видели, кто сейчас в кадре. Фильтр «Все / Знакомые / Незнакомцы» и поиск по имени. Нажмите на
   карточку, чтобы переименовать человека, объединить его с другим («Это тот же человек, что и…»)
-  или удалить. Сверху кнопки «Добавить человека» (с фото или с камеры), «Склеить дубли» и
+  или удалить. Там же все его ракурсы с фото: ракурс, где не этот человек или лица не разобрать,
+  можно удалить крестиком (последний ракурс не удаляется — тогда удаляют человека целиком). Сверху кнопки «Добавить человека» (с фото или с камеры), «Склеить дубли» и
   «Удалить всех незнакомцев».
 - **Камеры.** Живое видео с разметкой, частота кадров камеры и анализа, день или ночь, кто в
   кадре. Кнопка «Изменить зону»: нарисуйте прямоугольник мышкой или пальцем прямо на видео и
@@ -319,11 +320,11 @@ automation:
 
 ```bash
 mkdir -p /opt/face-engine/data && cd /opt/face-engine
-podman build --network host -t localhost/face-engine:1.6.4 ./face_engine
+podman build --network host -t localhost/face-engine:1.6.5 ./face_engine
 podman run -d --name face-engine --network host --restart unless-stopped \
   -v /opt/face-engine/data:/data -v homeassistant_config:/homeassistant \
   -e TZ=Europe/Moscow -e FACE_MODEL=buffalo_s -e FACE_DET_SIZE=480 -e FACE_PROCESS_FPS=1 \
-  localhost/face-engine:1.6.4
+  localhost/face-engine:1.6.5
 ```
 
 `homeassistant_config` — это том Podman, который у контейнера Home Assistant смонтирован как

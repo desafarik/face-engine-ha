@@ -45,7 +45,8 @@ async def async_register_panel(hass: HomeAssistant, version: str) -> None:
         require_admin=True,
     )
     for command in (ws_state, ws_subscribe, ws_rename, ws_merge, ws_delete, ws_delete_unknowns,
-                    ws_merge_duplicates, ws_settings, ws_set_zone, ws_add_photos, ws_add_from_camera, ws_stats):
+                    ws_merge_duplicates, ws_settings, ws_set_zone, ws_add_photos, ws_add_from_camera, ws_stats,
+                    ws_angles, ws_delete_angle, ws_delete_main_photo):
         websocket_api.async_register_command(hass, command)
 
 
@@ -207,6 +208,32 @@ async def ws_stats(hass, hub, msg):
     labels = {sid: hub.stream_label(sid) for sid in hub.streams}
     stats["cameras"] = labels
     return stats
+
+
+async def _refresh_persons(hass, hub) -> None:
+    """Число ракурсов и главное фото поменялись — перечитать людей и сообщить странице."""
+    hub.persons = {p["id"]: p for p in await hub.api.persons()}
+    hub._notify()
+
+
+@_command("angles", {vol.Required("person_id"): int})
+async def ws_angles(hass, hub, msg):
+    """Ракурсы человека (фото каждого — /api/face_engine/<запись>/angle/<id>)."""
+    return await hub.api.angles(msg["person_id"])
+
+
+@_command("delete_angle", {vol.Required("angle_id"): int})
+async def ws_delete_angle(hass, hub, msg):
+    result = await hub.api.delete_angle(msg["angle_id"])
+    await _refresh_persons(hass, hub)
+    return result
+
+
+@_command("delete_main_photo", {vol.Required("person_id"): int})
+async def ws_delete_main_photo(hass, hub, msg):
+    result = await hub.api.delete_main_photo(msg["person_id"])
+    await _refresh_persons(hass, hub)
+    return result
 
 
 @_command("add_photos", {vol.Required("name"): str, vol.Required("images"): [str]})

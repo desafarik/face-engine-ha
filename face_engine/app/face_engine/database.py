@@ -237,6 +237,54 @@ class FaceDatabase:
             self._conn.commit()
             self._reload()
 
+    def _image_file(self, image_path: str | None) -> Path | None:
+        """Файл фото ракурса. В базе путь полный; если папку с данными перенесли — ищем по имени в faces/."""
+        if not image_path:
+            return None
+        path = Path(image_path)
+        if path.is_file():
+            return path
+        moved = self.faces_dir / path.parent.name / path.name
+        return moved if moved.is_file() else None
+
+    def list_embeddings(self, person_id: int) -> list[dict]:
+        """Ракурсы человека: id, откуда (enroll — добавлено вручную, auto — само), качество, когда, фото."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, source, quality, created_at, image_path FROM embeddings WHERE person_id = ? ORDER BY created_at",
+                (person_id,),
+            ).fetchall()
+        return [{"id": r["id"], "source": r["source"], "quality": round(float(r["quality"]), 3),
+                 "created_at": r["created_at"],
+                 "has_image": self._image_file(r["image_path"]) is not None} for r in rows]
+
+    def embedding_image(self, embedding_id: int) -> Path | None:
+        with self._lock:
+            row = self._conn.execute("SELECT image_path FROM embeddings WHERE id = ?", (embedding_id,)).fetchone()
+        return self._image_file(row["image_path"]) if row is not None else None
+
+    def delete_embedding(self, embedding_id: int) -> int:
+        """Удалить один ракурс (вектор и его фото). Возвращает id человека. Последний ракурс не удаляется:
+        без векторов человека нельзя узнать — тогда удаляют человека целиком."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT person_id, image_path FROM embeddings WHERE id = ?", (embedding_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError("Ракурс не найден")
+            left = self._conn.execute(
+                "SELECT COUNT(*) FROM embeddings WHERE person_id = ?", (row["person_id"],)
+            ).fetchone()[0]
+            if left <= 1:
+                raise ValueError("Это последний ракурс. Чтобы убрать человека, удалите его целиком")
+            self._conn.execute("DELETE FROM embeddings WHERE id = ?", (embedding_id,))
+            self._conn.commit()
+            image = self._image_file(row["image_path"])
+            if image is not None:
+                image.unlink(missing_ok=True)
+            self._reload()
+            return int(row["person_id"])
+
     def try_learn(
         self,
         person_id: int,

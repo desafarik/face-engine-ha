@@ -58,6 +58,18 @@ class FaceBridgeApi:
     async def person_photo(self, person_id: int) -> bytes:
         return await self._request("GET", f"/api/persons/{person_id}/photo.jpg")
 
+    async def angles(self, person_id: int) -> dict:
+        return await self._request("GET", f"/api/persons/{person_id}/angles")
+
+    async def angle_photo(self, angle_id: int) -> bytes:
+        return await self._request("GET", f"/api/angles/{angle_id}/photo.jpg")
+
+    async def delete_angle(self, angle_id: int) -> dict:
+        return await self._request("DELETE", f"/api/angles/{angle_id}")
+
+    async def delete_main_photo(self, person_id: int) -> dict:
+        return await self._request("DELETE", f"/api/persons/{person_id}/photo")
+
     async def persons_sheet(self) -> bytes:
         return await self._request("GET", "/api/persons/sheet.jpg", timeout=30)
 

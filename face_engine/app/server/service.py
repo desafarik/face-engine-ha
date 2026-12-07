@@ -824,6 +824,28 @@ class FaceService:
         stream.pipeline.wake(seconds)
         return True
 
+    def angles(self, person_id: int) -> dict:
+        """Ракурсы человека и есть ли у него отдельное главное фото (лучший кадр незнакомца)."""
+        if self.db.get_by_id(person_id) is None:
+            raise KeyError("Человек не найден")
+        main = self.db.faces_dir / str(person_id) / "snapshot.jpg"
+        return {"person_id": person_id, "angles": self.db.list_embeddings(person_id),
+                "main_photo": main.is_file()}
+
+    def angle_photo(self, embedding_id: int) -> Path | None:
+        return self.db.embedding_image(embedding_id)
+
+    def delete_angle(self, embedding_id: int) -> dict:
+        person_id = self.db.delete_embedding(embedding_id)
+        return self.angles(person_id)
+
+    def delete_main_photo(self, person_id: int) -> dict:
+        """Убрать главное фото (snapshot.jpg). Вместо него будет показываться фото одного из ракурсов."""
+        if self.db.get_by_id(person_id) is None:
+            raise KeyError("Человек не найден")
+        (self.db.faces_dir / str(person_id) / "snapshot.jpg").unlink(missing_ok=True)
+        return self.angles(person_id)
+
     def delete(self, person_id: int) -> None:
         person = self.db.get_by_id(person_id)
         if person is None:

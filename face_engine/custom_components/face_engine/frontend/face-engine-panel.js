@@ -24,6 +24,11 @@ const TEXTS = {
     rename: "Переименовать", save: "Сохранить", cancel: "Отмена", close: "Закрыть", delete: "Удалить",
     newName: "Новое имя", sameAs: "Это тот же человек, что и…", merge: "Объединить",
     mergeHint: "Все фото и векторы перейдут к выбранному человеку, эта запись удалится.",
+    anglesTitle: "Ракурсы", mainPhoto: "главное фото", srcEnroll: "добавлено", srcAuto: "само", noImage: "без фото",
+    anglesHint: "Удалите фото, где не этот человек или лица не разобрать: такие ракурсы мешают узнаванию и путают людей.",
+    deleteAngle: "Удалить", confirmDeleteAngle: "Удалить этот ракурс? Система перестанет сравнивать лица с ним.",
+    confirmDeleteMain: "Убрать главное фото? Вместо него будет показываться фото одного из ракурсов. Узнавание не изменится.",
+    angleDeleted: "Ракурс удалён", mainDeleted: "Главное фото убрано", loadingAngles: "Загружаю ракурсы…",
     confirmDelete: (n) => `Удалить «${n}» вместе со всеми фото? Это нельзя отменить.`,
     confirmMerge: (a, b) => `Объединить «${a}» с «${b}»? «${a}» исчезнет, его фото перейдут к «${b}».`,
     confirmDeleteStrangers: (n) => `Удалить всех незнакомцев (${n})? Знакомые люди не затрагиваются.`,
@@ -71,6 +76,11 @@ const TEXTS = {
     rename: "Rename", save: "Save", cancel: "Cancel", close: "Close", delete: "Delete",
     newName: "New name", sameAs: "This is the same person as…", merge: "Merge",
     mergeHint: "All photos and vectors move to the chosen person; this record is removed.",
+    anglesTitle: "Angles", mainPhoto: "main photo", srcEnroll: "added", srcAuto: "learned", noImage: "no photo",
+    anglesHint: "Delete photos that show someone else or where the face can't be made out: such angles hurt recognition and mix people up.",
+    deleteAngle: "Delete", confirmDeleteAngle: "Delete this angle? Faces will no longer be compared with it.",
+    confirmDeleteMain: "Remove the main photo? A photo of one of the angles will be shown instead. Recognition is not affected.",
+    angleDeleted: "Angle deleted", mainDeleted: "Main photo removed", loadingAngles: "Loading angles…",
     confirmDelete: (n) => `Delete “${n}” with all photos? This cannot be undone.`,
     confirmMerge: (a, b) => `Merge “${a}” into “${b}”? “${a}” disappears, its photos move to “${b}”.`,
     confirmDeleteStrangers: (n) => `Delete all strangers (${n})? Known people are kept.`,
@@ -160,6 +170,15 @@ const STYLE = `
   .dialog { background: var(--card-background-color); color: var(--primary-text-color); border-radius: 16px; width: 100%; max-width: 480px;
             max-height: 92vh; overflow: auto; padding: 20px; box-sizing: border-box; }
   .dialog h2 { margin: 0 0 12px; font-size: 20px; font-weight: 500; }
+  .angles { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin-top: 6px; }
+  .angle { position: relative; aspect-ratio: 1; border-radius: 10px; background: #222 center / cover no-repeat; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; color: #aaa; font-size: 12px; }
+  .angle.main { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  .angle .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 2px 4px; font-size: 11px; color: #fff;
+    background: rgba(0,0,0,.55); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .angle .x { position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 50%; border: none; cursor: pointer;
+    background: rgba(0,0,0,.6); color: #fff; font-size: 16px; line-height: 26px; padding: 0; }
+  .angle .x:hover, .angle .x:focus-visible { background: var(--error-color, #db4437); }
   .dialog .big { width: 100%; max-width: 260px; aspect-ratio: 1; border-radius: 12px; background: #222 center / cover no-repeat; margin: 0 auto 12px; }
   .dialog label { display: block; font-size: 13px; color: var(--secondary-text-color); margin: 12px 0 4px; }
   .dialog .line { display: flex; gap: 8px; }
@@ -467,8 +486,11 @@ class FaceEnginePanel extends HTMLElement {
     const dlg = this._dialog(`
       <h2>${esc(p.name)}${p.is_unknown ? ` <span class="muted">(${t.stranger})</span>` : ""}</h2>
       <div class="big"></div>
-      <div class="muted">${p.embeddings} ${t.angles} · ${t.seen} ${this._ago(p.last_seen)}</div>
+      <div class="muted"><span class="count">${p.embeddings}</span> ${t.angles} · ${t.seen} ${this._ago(p.last_seen)}</div>
       <div class="muted pstats" style="margin-top:4px"></div>
+      <label>${t.anglesTitle}</label>
+      <div class="angles"><span class="muted">${t.loadingAngles}</span></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${t.anglesHint}</div>
       <label>${t.newName}</label>
       <div class="line"><input type="text" class="name" value="${esc(p.is_unknown ? "" : p.name)}" placeholder="${esc(p.name)}">
         <button class="btn primary rename">${t.save}</button></div>
@@ -478,6 +500,7 @@ class FaceEnginePanel extends HTMLElement {
       <div class="muted" style="font-size:12px;margin-top:4px">${t.mergeHint}</div>` : ""}
       <div class="footer"><button class="btn danger del">${t.delete}</button><span style="flex:1"></span><button class="btn close">${t.close}</button></div>`);
     this._photoUrl(p).then((url) => { if (url) dlg.querySelector(".big").style.backgroundImage = `url(${url})`; });
+    this._angles(dlg, p);
     this._ws("stats", { days: 30, person_id: p.id }).then((st) => {
       const ps = st.persons[0];
       dlg.querySelector(".pstats").textContent = ps
@@ -507,6 +530,57 @@ class FaceEnginePanel extends HTMLElement {
     });
     dlg.querySelector(".close").addEventListener("click", () => dlg.remove());
     if (!p.is_unknown) name.select(); else name.focus();
+  }
+
+  _angleUrl(id) {
+    const key = `a:${id}`;  // фото ракурса не меняется — кэш по id
+    if (!this._photos.has(key)) {
+      this._photos.set(key, this._hass.fetchWithAuth(`/api/face_engine/${this._entryId}/angle/${id}`)
+        .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null));
+    }
+    return this._photos.get(key);
+  }
+
+  async _angles(dlg, p, data) {
+    const t = this.t, box = dlg.querySelector(".angles");
+    try {
+      data = data || await this._ws("angles", { person_id: p.id });
+    } catch (e) {
+      box.textContent = `${t.error}: ${e.message || e}`;
+      return;
+    }
+    const date = (ts) => new Date(ts * 1000).toLocaleDateString(this._hass.language || "ru", { day: "numeric", month: "short" });
+    const tiles = [];
+    if (data.main_photo) tiles.push(`<div class="angle main" data-main="1"><span class="cap">${t.mainPhoto}</span>
+      <button class="x" title="${t.deleteAngle}" aria-label="${t.deleteAngle}">×</button></div>`);
+    for (const a of data.angles) {
+      tiles.push(`<div class="angle" data-id="${a.id}">${a.has_image ? "" : t.noImage}
+        <span class="cap">${a.source === "auto" ? t.srcAuto : t.srcEnroll} · ${date(a.created_at)}</span>
+        <button class="x" title="${t.deleteAngle}" aria-label="${t.deleteAngle}">×</button></div>`);
+    }
+    box.innerHTML = tiles.join("");
+    const big = dlg.querySelector(".big");
+    const person = () => this._data.persons.find((x) => x.id === p.id) || p;
+    box.querySelectorAll(".angle").forEach((el) => {
+      if (el.dataset.main) {
+        this._photoUrl(person()).then((url) => { if (url) el.style.backgroundImage = `url(${url})`; });
+      } else if (data.angles.find((a) => a.id === Number(el.dataset.id)).has_image) {
+        this._angleUrl(el.dataset.id).then((url) => { if (url) el.style.backgroundImage = `url(${url})`; });
+      }
+      el.querySelector(".x").addEventListener("click", async () => {
+        const main = Boolean(el.dataset.main);
+        if (!confirm(main ? t.confirmDeleteMain : t.confirmDeleteAngle)) return;
+        const res = await this._run(main ? this._ws("delete_main_photo", { person_id: p.id })
+          : this._ws("delete_angle", { angle_id: Number(el.dataset.id) }), main ? t.mainDeleted : t.angleDeleted);
+        if (!res) return;
+        const fresh = person();
+        big.style.backgroundImage = "";
+        this._photoUrl(fresh).then((url) => { if (url) big.style.backgroundImage = `url(${url})`; });
+        const count = dlg.querySelector(".count");
+        if (count) count.textContent = fresh.embeddings;
+        this._angles(dlg, p, res);
+      });
+    });
   }
 
   _addDialog() {

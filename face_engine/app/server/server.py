@@ -6,6 +6,10 @@ GET  /api/info                        версия, устройство (CPU/GP
 GET  /api/persons                     люди и незнакомцы из базы
 POST /api/persons                     {"name", "images": [base64 JPEG…]} — добавить человека / фото
 GET  /api/persons/{id}/photo.jpg      фото человека (лучший кадр или добавленное фото)
+GET  /api/persons/{id}/angles         ракурсы человека (векторы с фото)
+DELETE /api/persons/{id}/photo        убрать главное фото (лучший кадр незнакомца)
+GET  /api/angles/{id}/photo.jpg       фото ракурса
+DELETE /api/angles/{id}               удалить ракурс (последний нельзя)
 POST /api/persons/delete_unknowns    удалить всех незнакомцев unknown_N
 POST /api/streams/{id}/wake           {"seconds": 30} — анализировать каждый кадр, даже без движения
 POST /api/persons/{id}/rename         {"name"} — переименовать (имя занято — объединить)
@@ -259,6 +263,32 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
             return web.json_response({"error": e.args[0]}, status=404)
         return web.json_response({"ok": True})
 
+    async def angles(request):
+        try:
+            return web.json_response(await asyncio.to_thread(service.angles, int(request.match_info["pid"])))
+        except KeyError as e:
+            return web.json_response({"error": e.args[0]}, status=404)
+
+    async def angle_photo(request):
+        path = await asyncio.to_thread(service.angle_photo, int(request.match_info["eid"]))
+        if path is None:
+            return web.json_response({"error": "нет фото"}, status=404)
+        return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "no-store"})
+
+    async def delete_angle(request):
+        try:
+            return web.json_response(await asyncio.to_thread(service.delete_angle, int(request.match_info["eid"])))
+        except KeyError as e:
+            return web.json_response({"error": e.args[0]}, status=404)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+
+    async def delete_main_photo(request):
+        try:
+            return web.json_response(await asyncio.to_thread(service.delete_main_photo, int(request.match_info["pid"])))
+        except KeyError as e:
+            return web.json_response({"error": e.args[0]}, status=404)
+
     async def cameras(_request):
         return web.json_response(service.server_cameras())
 
@@ -343,6 +373,10 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_get(r"/api/persons/{pid:\d+}/photo.jpg", person_photo)
     app.router.add_post(r"/api/persons/{pid:\d+}/rename", rename_person)
     app.router.add_delete(r"/api/persons/{pid:\d+}", delete_person)
+    app.router.add_get(r"/api/persons/{pid:\d+}/angles", angles)
+    app.router.add_delete(r"/api/persons/{pid:\d+}/photo", delete_main_photo)
+    app.router.add_get(r"/api/angles/{eid:\d+}/photo.jpg", angle_photo)
+    app.router.add_delete(r"/api/angles/{eid:\d+}", delete_angle)
     app.router.add_get("/api/settings", get_settings)
     app.router.add_put("/api/settings", put_settings)
     app.router.add_get("/api/cameras", cameras)

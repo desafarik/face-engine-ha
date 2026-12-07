@@ -44,6 +44,19 @@ class PersonPhotoView(HomeAssistantView):
             raise web.HTTPNotFound from None
 
 
+class AnglePhotoView(HomeAssistantView):
+    url = "/api/face_engine/{entry_id}/angle/{aid}"
+    name = "api:face_engine:angle"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entry_id: str, aid: str) -> web.Response:
+        hub = _hub(request.app["hass"], entry_id)
+        try:
+            return _jpeg(await hub.api.angle_photo(int(aid)))
+        except (BridgeError, ValueError):
+            raise web.HTTPNotFound from None
+
+
 class PersonsSheetView(HomeAssistantView):
     url = "/api/face_engine/{entry_id}/people"
     name = "api:face_engine:people"
@@ -72,6 +85,7 @@ class ZonePreviewView(HomeAssistantView):
 
 def register_views(hass: HomeAssistant) -> None:
     hass.http.register_view(PersonPhotoView)
+    hass.http.register_view(AnglePhotoView)
     hass.http.register_view(PersonsSheetView)
     hass.http.register_view(ZonePreviewView)
 

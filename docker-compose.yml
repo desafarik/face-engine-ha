@@ -9,7 +9,7 @@
 services:
   face-engine:
     build: ./face_engine
-    image: local/face-engine:1.6.4
+    image: local/face-engine:1.6.5
     container_name: face-engine
     restart: unless-stopped
     # Та же сеть, что у компьютера: Home Assistant (обычно тоже network_mode: host)
