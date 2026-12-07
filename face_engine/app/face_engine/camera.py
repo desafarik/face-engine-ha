@@ -31,6 +31,7 @@ class Camera(threading.Thread):
         self._frame: np.ndarray | None = None
         self._seq = 0
         self._cond = threading.Condition()
+        self.on_frame = None  # вызывается с каждым новым кадром (буфер кадров конвейера)
         self._stop_event = threading.Event()
 
     @property
@@ -73,6 +74,9 @@ class Camera(threading.Thread):
                 with self._cond:
                     self._frame, self._seq = frame, self._seq + 1
                     self._cond.notify_all()
+                hook = self.on_frame
+                if hook is not None:
+                    hook(frame)
                 n += 1
                 if time.time() - t0 >= 2.0:
                     self.fps, t0, n = n / (time.time() - t0), time.time(), 0

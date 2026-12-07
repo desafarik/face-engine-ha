@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import threading
+from collections import deque
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,7 @@ from face_engine.analyzer import FaceAnalyzer
 from face_engine.camera import Camera
 from face_engine.config import mask_source, parse_source
 from face_engine.database import FaceDatabase
-from face_engine.draw import _font, annotate
+from face_engine.draw import _font, annotate, placeholder
 from face_engine.imgio import imread
 from face_engine.events import EventBus, console_handler, jsonl_handler
 from face_engine.pipeline import CameraPipeline
@@ -71,6 +72,7 @@ class PushSource:
         self._cond = threading.Condition()
         self._stopped = False
         self._t0, self._n = time.time(), 0
+        self.on_frame = None  # как у Camera: каждый новый кадр — в буфер конвейера
 
     @property
     def connected(self) -> bool:
@@ -83,6 +85,9 @@ class PushSource:
         with self._cond:
             self._frame, self._seq, self._last = frame, self._seq + 1, time.time()
             self._cond.notify_all()
+        hook = self.on_frame
+        if hook is not None:
+            hook(frame)
         self._n += 1
         if time.time() - self._t0 >= 5:
             self.fps, self._t0, self._n = self._n / (time.time() - self._t0), time.time(), 0
@@ -106,8 +111,13 @@ MOTION_MIN_AREA = 0.004   # доля изменившихся точек кад�
 MOTION_HOLD = 4.0         # с: столько анализировать после последнего движения
 FACE_HOLD = 5.0           # с: столько анализировать после последнего найденного лица (человек стоит неподвижно)
 
-BURST_MAX_FPS = 4.0       # ускоренный режим: пока лицо «определяю…», анализировать до 4 кадров/с (сколько тянет процессор)
-BURST_MAX_SECONDS = 8.0   # но не дольше 8 с на одно лицо (например, человек стоит боком и лицо не годится для сравнения)
+BURST_MAX_SECONDS = 8.0   # разбирать запись не дольше 8 с на одно лицо (например, человек стоит боком и лицо не годится)
+# Разбор записи: пока есть лицо «определяю…», кадры из зоны копятся в очередь и анализируются все по
+# порядку, даже если человек уже ушёл, — а не только тот, что успели взять из прямого эфира.
+REPLAY_FPS = 5.0          # сколько кадров в секунду класть в очередь
+REPLAY_SECONDS = 6.0      # очередь не длиннее 6 с (при 1080p и зоне 70×80 % — около 100 МБ памяти)
+PREROLL_SECONDS = 1.0     # пока идёт анализ, держать про запас последнюю секунду: кадры, пришедшие, пока
+                          # анализировался первый кадр с лицом, тоже попадут в разбор
 TRACK_MEMORY_FRAMES = 3.5  # сколько интервалов анализа лицо помнится без обнаружения (не меньше track_max_age)
 NIGHT_COLOR_SHARE = 0.01  # доля «цветных» точек, ниже которой кадр считается чёрно-белым (ИК-подсветка)
 NIGHT_SWITCH_AFTER = 10.0 # с: столько кадр должен оставаться ч/б (или цветным), чтобы переключить режим
@@ -224,6 +234,91 @@ class StreamPipeline(CameraPipeline):
         self._n_faces = 0
         self.seq = 0
         self._frame_cond = threading.Condition()
+        # Очередь кадров для разбора записи: (когда пришёл, кадр зоны, зона в координатах кадра)
+        self._buf: deque = deque(maxlen=int(REPLAY_FPS * REPLAY_SECONDS))
+        self._buf_cond = threading.Condition()
+        self._recording = False
+        self._current_ts = 0.0  # когда пришёл кадр, который сейчас анализируется в прямом эфире
+        self._last_kept = 0.0
+        self._live: np.ndarray | None = None  # последний кадр от камеры (для показа при разборе)
+        self.replay_lag = 0.0  # на сколько секунд разбор отстаёт от прямого эфира
+        camera.on_frame = self._on_frame
+
+    def _on_frame(self, frame: np.ndarray) -> None:
+        """Вызывается потоком камеры с каждым кадром. Во время разбора — кладёт кадр зоны в очередь."""
+        now = time.time()
+        self._frame_ts, self._live = now, frame
+        if not (self._recording or self.analyzing) or now - self._last_kept < 1.0 / REPLAY_FPS:
+            return
+        box = self._zone_box(frame)
+        crop = frame if box is None else frame[box[1]:box[3], box[0]:box[2]].copy()  # без лишнего кадра целиком
+        with self._buf_cond:
+            self._buf.append((now, crop, box))
+            self._last_kept = now
+            if not self._recording:  # запас: только последняя секунда
+                while self._buf and now - self._buf[0][0] > PREROLL_SECONDS:
+                    self._buf.popleft()
+            self._buf_cond.notify_all()
+
+    def _set_recording(self, on: bool) -> None:
+        with self._buf_cond:
+            if on != self._recording:
+                self._recording = on
+                if on:  # разбор начинается с кадров, пришедших после уже проанализированного
+                    while self._buf and self._buf[0][0] <= self._current_ts:
+                        self._buf.popleft()
+                else:
+                    self._buf.clear()
+                    self.replay_lag = 0.0
+                self._buf_cond.notify_all()
+
+    def _next_buffered(self, timeout: float):
+        """Следующий кадр из очереди; None — разбор закончен (или кадров пока нет)."""
+        with self._buf_cond:
+            if self._recording and not self._buf:
+                self._buf_cond.wait_for(lambda: self._buf or not self._recording or self._stop_event.is_set(), timeout)
+            return self._buf.popleft() if self._buf else None
+
+    def run(self) -> None:
+        seq, next_t = 0, 0.0
+        t0, n = time.time(), 0
+        while not self._stop_event.is_set():
+            if self._recording:  # разбор записи: кадры по порядку и без пауз
+                item = self._next_buffered(timeout=1.0)
+                if item is None:
+                    if not self.camera.connected:
+                        self._set_recording(False)
+                    continue
+                job = lambda it=item: self.process_buffered(*it)  # noqa: E731
+            else:
+                wait = next_t - time.time()
+                if wait > 0:
+                    self._stop_event.wait(wait)
+                seq, frame = self.camera.read(seq, timeout=1.0)
+                if frame is None:
+                    if self.camera.finished:
+                        break
+                    if not self.camera.connected:
+                        self.view = placeholder(f"{self.camera.cam_name}: нет сигнала, переподключение…")
+                    continue
+                self._current_ts = time.time()
+                job = lambda f=frame: self.process(f)  # noqa: E731
+            start = time.time()
+            try:
+                self.view = job()
+            except Exception:
+                logger.exception("[%s] Ошибка обработки кадра", self.camera.cam_name)
+                self._set_recording(False)
+            next_t = start + self.period
+            self.last_ms = (time.time() - start) * 1000
+            self.frames_processed += 1
+            n += 1
+            if time.time() - t0 >= 2.0:
+                self.proc_fps, t0, n = n / (time.time() - t0), time.time(), 0
+
+    def stop(self) -> None:
+        super().stop()
+        self._set_recording(False)
 
     def wake(self, seconds: float) -> None:
         """Анализировать каждый кадр следующие seconds секунд, даже без движения."""
@@ -257,8 +352,8 @@ class StreamPipeline(CameraPipeline):
             self.analyze_fps, self._fps_t0, self._fps_n = self._fps_n / (now - self._fps_t0), now, 0
 
     def process(self, frame: np.ndarray) -> np.ndarray:
+        """Кадр из прямого эфира."""
         now = time.time()
-        self._frame_ts = now
         self.night = self._night.update(frame, now)
         self.recognizer.night = self.night
         box = self._zone_box(frame)
@@ -272,7 +367,26 @@ class StreamPipeline(CameraPipeline):
                 self.seq += 1
                 self._frame_cond.notify_all()
             return self.view
-        started = time.time()
+        return self._analyze(frame, region, box, now)
+
+    def process_buffered(self, ts: float, crop: np.ndarray, box) -> np.ndarray:
+        """Кадр из очереди разбора: пришёл ts назад, crop — зона анализа этого кадра."""
+        now = time.time()
+        self.replay_lag = now - ts
+        self.analyzing = True
+        self._count_analysis(now, True)
+        live = self._live
+        if box is not None and live is not None and live.shape[0] >= box[3] and live.shape[1] >= box[2]:
+            frame = live.copy()  # для показа: прямой эфир, а в зоне — разбираемый кадр
+            frame[box[1]:box[3], box[0]:box[2]] = crop
+        else:
+            frame, box = crop, None
+        return self._analyze(frame, crop, box, ts)
+
+    def _analyze(self, frame: np.ndarray, region: np.ndarray, box, ts: float) -> np.ndarray:
+        """ts — когда кадр снят (для трекера и голосования), отметки «в кадре» — по текущему времени."""
+        now = time.time()
+        started = now
         faces = self.analyzer.analyze(region, quality=self._quality())
         if box is not None:  # координаты из зоны — обратно в координаты всего кадра
             offset = np.array([box[0], box[1]], np.float32)
@@ -281,12 +395,12 @@ class StreamPipeline(CameraPipeline):
                 f.kps = f.kps + offset
         if faces:
             self._last_face = now
-        tracks, _lost = self.tracker.update([f.bbox for f in faces], now)
+        tracks, _lost = self.tracker.update([f.bbox for f in faces], ts)
 
         items, seen = [], {}
         for face, track in zip(faces, tracks):
             if face.embedding is not None:
-                self.recognizer.observe(track, face, frame, now)
+                self.recognizer.observe(track, face, frame, ts)
             items.append(self._label(face, track))
             ident = track.identity
             if ident is not None and ident.state in ("known", "unknown"):
@@ -312,7 +426,7 @@ class StreamPipeline(CameraPipeline):
                 self._tracks_log[track.id] = {"track": track.id, "first_seen": track.born or now,
                                               "last_seen": now, "person_id": pid}
         self.analyze_ms = (time.time() - started) * 1000
-        self._update_burst(tracks, now)
+        self._update_burst(tracks, ts)
         with self._frame_cond:
             self._frame, self._items, self._n_faces = frame, items, len(faces)
             self.seq += 1
@@ -336,20 +450,22 @@ class StreamPipeline(CameraPipeline):
         return draw_zone_grid(frame, zone)
 
     def _update_burst(self, tracks: list, now: float) -> None:
-        """Пока в кадре есть неопознанное лицо — анализировать без пауз (не дольше BURST_MAX_SECONDS на лицо).
-        Когда все лица определены (знакомый или незнакомец) или их нет — обычная частота process_fps."""
+        """Пока есть неопознанное лицо — разбирать запись (не дольше BURST_MAX_SECONDS на лицо). Лицо, которое
+        на одном-двух кадрах не нашлось (размыто), ещё «живо» в трекере — разбор не прерывается.
+        Когда все лица определены (знакомый или незнакомец) или пропали — прямой эфир с частотой process_fps."""
         alive = {t.id for t in self.tracker.tracks}
         self._burst_start = {tid: ts for tid, ts in self._burst_start.items() if tid in alive}
         burst = False
-        for t in tracks:
+        for t in self.tracker.tracks:
             if t.identity is None or t.identity.state == "pending":
                 started = self._burst_start.setdefault(t.id, now)
                 burst = burst or now - started < BURST_MAX_SECONDS
         self._set_burst(burst)
 
     def _set_burst(self, on: bool) -> None:
+        """Есть лицо «определяю…» — разбирать запись (все кадры по порядку), нет — прямой эфир."""
         self.burst = on
-        self.period = min(self._base_period, 1.0 / BURST_MAX_FPS) if on else self._base_period
+        self._set_recording(on)
 
     def present(self, timeout: float) -> list[dict]:
         """Кто был в кадре за последние timeout секунд."""
@@ -378,7 +494,8 @@ class StreamPipeline(CameraPipeline):
             frame, items, n = self._frame, self._items, self._n_faces
         if frame is None or not self.camera.connected:
             return self.view
-        state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}{' | ускоренно' if self.burst else ''}" if self.analyzing
+        replay = f" | разбор записи −{self.replay_lag:.1f} с" if self.burst else ""
+        state = (f"анализ {self.analyze_ms:.0f} мс | лиц: {n}{replay}" if self.analyzing
                  else "ожидание движения")
         night = " | ночь (ИК)" if self.night else ""
         header = f"{self.camera.cam_name} | {self.analyzer.device} | {state}{night} | {self._fps_text()}"
