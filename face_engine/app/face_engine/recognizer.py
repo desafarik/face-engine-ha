@@ -35,6 +35,8 @@ class Identity:
     best_snapshot: np.ndarray | None = None
     last_learn: float = 0.0
     last_touch: float = 0.0
+    saved_quality: float = -1.0  # качество кадра, сохранённого как фото незнакомца (snapshot.jpg)
+    saved_at: float = 0.0
 
 
 class Recognizer:
@@ -63,6 +65,7 @@ class Recognizer:
         if face.quality > ident.best_quality:
             ident.best_quality = face.quality
             ident.best_snapshot = expand_crop(frame, face.bbox)
+        self._update_photo(ident, now)
         ident.samples.append((face.quality, emb, face.crop))
         ident.samples = sorted(ident.samples, key=lambda s: s[0], reverse=True)[:10]
 
@@ -126,8 +129,22 @@ class Recognizer:
                 break
         if ident.best_snapshot is not None:
             imwrite(self.db.faces_dir / str(person.id) / "snapshot.jpg", ident.best_snapshot)
+            ident.saved_quality, ident.saved_at = ident.best_quality, now
         ident.person_id, ident.name, ident.similarity = person.id, person.name, 0.0
         self._emit("unknown_new", ident, force=True)
+
+    def _update_photo(self, ident: Identity, now: float) -> None:
+        """Незнакомец создаётся по первым кадрам, когда человек ещё далеко. Пока он подходит ближе и кадр
+        становится заметно лучше — заменить его фото (не чаще раза в 2 с)."""
+        if ident.state != "unknown" or ident.person_id is None or ident.saved_quality < 0:
+            return
+        if ident.best_quality < ident.saved_quality * 1.15 or now - ident.saved_at < 2.0:
+            return
+        person = self.db.get_by_id(ident.person_id)
+        if person is None or not person.is_unknown:
+            return
+        if imwrite(self.db.faces_dir / str(person.id) / "snapshot.jpg", ident.best_snapshot):
+            ident.saved_quality, ident.saved_at = ident.best_quality, now
 
     def _maybe_learn(self, ident: Identity, face: Face, sim: float, now: float) -> None:
         if not self.learn["enabled"] or now - ident.last_learn < self.learn["interval"]:
