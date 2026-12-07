@@ -73,6 +73,7 @@ home assistant/
   сколько раз» и последние появления. Визит — одно появление перед камерой; отошёл меньше чем на
   минуту и вернулся — тот же визит. Лицо с надписью «определяю…» тоже считается: если его потом
   узнали, это визит этого человека, а не ещё один; если так и не узнали — визит «Не опознан».
+  Несколько «Не опознан» подряд на одной камере (не одновременно, с разрывом до 20 с) — один визит.
   Визиты хранятся 180 дней.
 - **Настройки.** Переключатели «Запоминать незнакомцев» и «Анализировать только при движении»,
   версия дополнения.
@@ -318,11 +319,11 @@ automation:
 
 ```bash
 mkdir -p /opt/face-engine/data && cd /opt/face-engine
-podman build --network host -t localhost/face-engine:1.6.3 ./face_engine
+podman build --network host -t localhost/face-engine:1.6.4 ./face_engine
 podman run -d --name face-engine --network host --restart unless-stopped \
   -v /opt/face-engine/data:/data -v homeassistant_config:/homeassistant \
   -e TZ=Europe/Moscow -e FACE_MODEL=buffalo_s -e FACE_DET_SIZE=480 -e FACE_PROCESS_FPS=1 \
-  localhost/face-engine:1.6.3
+  localhost/face-engine:1.6.4
 ```
 
 `homeassistant_config` — это том Podman, который у контейнера Home Assistant смонтирован как

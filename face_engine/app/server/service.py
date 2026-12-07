@@ -269,6 +269,11 @@ class StreamPipeline(CameraPipeline):
                         self._buf.popleft()
                 else:
                     self._buf.clear()
+                    # Разбор отставал от прямого эфира: следующий кадр будет на replay_lag секунд «позже».
+                    # Сдвигаем треки, иначе трекер решит, что лица пропали, и заведёт их заново —
+                    # одно и то же лицо снова «определяю…», снова разбор и лишний визит.
+                    for t in self.tracker.tracks:
+                        t.last_seen += self.replay_lag
                     self.replay_lag = 0.0
                 self._buf_cond.notify_all()
 
@@ -423,8 +428,9 @@ class StreamPipeline(CameraPipeline):
                 if not resolved and track.hits < PENDING_MIN_HITS:  # мелькнуло на одном кадре — не считаем
                     continue
                 pid = (ident.person_id if ident.person_id is not None else UNNAMED) if resolved else None
-                self._tracks_log[track.id] = {"track": track.id, "first_seen": track.born or now,
-                                              "last_seen": now, "person_id": pid}
+                # Время кадра (при разборе записи оно отстаёт от текущего), «seen» — когда записано.
+                self._tracks_log[track.id] = {"track": track.id, "first_seen": track.born or ts,
+                                              "last_seen": ts, "person_id": pid, "seen": now}
         self.analyze_ms = (time.time() - started) * 1000
         self._update_burst(tracks, ts)
         with self._frame_cond:
@@ -479,9 +485,9 @@ class StreamPipeline(CameraPipeline):
         """Лица за последние timeout секунд, включая ещё не опознанные (для журнала визитов)."""
         cutoff = time.time() - timeout
         with self._present_lock:
-            for tid in [tid for tid, t in self._tracks_log.items() if t["last_seen"] < cutoff]:
+            for tid in [tid for tid, t in self._tracks_log.items() if t["seen"] < cutoff]:
                 del self._tracks_log[tid]
-            return [dict(t) for t in self._tracks_log.values()]
+            return [{k: v for k, v in t.items() if k != "seen"} for t in self._tracks_log.values()]
 
     def wait_frame(self, after_seq: int, timeout: float) -> int:
         with self._frame_cond:
