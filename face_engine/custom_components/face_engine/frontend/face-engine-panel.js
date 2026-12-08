@@ -26,6 +26,12 @@ const TEXTS = {
     mergeHint: "Все фото и векторы перейдут к выбранному человеку, эта запись удалится.",
     anglesTitle: "Ракурсы", mainPhoto: "главное фото", srcEnroll: "добавлено", srcAuto: "само", noImage: "без фото",
     anglesHint: "Удалите фото, где не этот человек или лица не разобрать: такие ракурсы мешают узнаванию и путают людей.",
+    visitTitle: "Появление", visitNoPhoto: "Фото нет: визит был до обновления 1.6.9 или фото старше 30 дней.",
+    visitSaveName: "Сохранить лицо в базу под именем", visitAddTo: (n) => `Добавить это фото к «${n}»`,
+    visitHintPending: "Лицо так и не опознали. Впишите имя: если такой человек уже есть, фото добавится к нему, иначе появится новый человек.",
+    visitHintStranger: (n) => `Это незнакомец ${n}. Имя достанется ему вместе со всеми его фото; если имя уже занято — он объединится с тем человеком.`,
+    visitHintKnown: "Фото добавится к ракурсам этого человека. Можно вписать другое имя, если система ошиблась.",
+    visitSaved: (n) => `Лицо сохранено: ${n}`, openPerson: "Открыть карточку", visitShot: "Лучший кадр лица за визит",
     deleteAngle: "Удалить", confirmDeleteAngle: "Удалить этот ракурс? Система перестанет сравнивать лица с ним.",
     confirmDeleteMain: "Убрать главное фото? Вместо него будет показываться фото одного из ракурсов. Узнавание не изменится.",
     angleDeleted: "Ракурс удалён", mainDeleted: "Главное фото убрано", loadingAngles: "Загружаю ракурсы…",
@@ -90,6 +96,12 @@ const TEXTS = {
     mergeHint: "All photos and vectors move to the chosen person; this record is removed.",
     anglesTitle: "Angles", mainPhoto: "main photo", srcEnroll: "added", srcAuto: "learned", noImage: "no photo",
     anglesHint: "Delete photos that show someone else or where the face can't be made out: such angles hurt recognition and mix people up.",
+    visitTitle: "Visit", visitNoPhoto: "No photo: the visit happened before update 1.6.9, or the photo is older than 30 days.",
+    visitSaveName: "Save the face under the name", visitAddTo: (n) => `Add this photo to “${n}”`,
+    visitHintPending: "The face was never identified. Enter a name: if that person exists, the photo is added to them, otherwise a new person is created.",
+    visitHintStranger: (n) => `This is stranger ${n}. The name goes to them together with all their photos; if the name is taken, they are merged with that person.`,
+    visitHintKnown: "The photo is added to this person's angles. Enter another name if the system got it wrong.",
+    visitSaved: (n) => `Face saved: ${n}`, openPerson: "Open card", visitShot: "Best face shot of the visit",
     deleteAngle: "Delete", confirmDeleteAngle: "Delete this angle? Faces will no longer be compared with it.",
     confirmDeleteMain: "Remove the main photo? A photo of one of the angles will be shown instead. Recognition is not affected.",
     angleDeleted: "Angle deleted", mainDeleted: "Main photo removed", loadingAngles: "Loading angles…",
@@ -241,6 +253,8 @@ const STYLE = `
   table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
   table.data tr.click { cursor: pointer; }
   table.data tr.click:hover td { background: var(--secondary-background-color, rgba(127,127,127,.08)); }
+  .dialog .shot { width: 100%; max-width: 300px; aspect-ratio: 1; border-radius: 12px; background: #222 center / contain no-repeat; margin: 0 auto 8px; }
+  .thumb.none { background: transparent; border: 1px dashed var(--divider-color); box-sizing: border-box; }
   .thumb { width: 28px; height: 28px; border-radius: 50%; background: #333 center / cover; display: inline-block; vertical-align: middle; margin-right: 8px; }
   .tag { font-size: 11px; border-radius: 10px; padding: 1px 7px; border: 1px solid var(--divider-color); color: var(--secondary-text-color); margin-left: 6px; }
   .scroll { overflow-x: auto; }
@@ -572,6 +586,54 @@ class FaceEnginePanel extends HTMLElement {
     });
     dlg.querySelector(".close").addEventListener("click", () => dlg.remove());
     if (!p.is_unknown) name.select(); else name.focus();
+  }
+
+  _visitUrl(v) {
+    const key = `v:${v.photo}:${v.ongoing ? Math.round(v.end) : ""}`;  // идущий визит — фото ещё может смениться
+    if (!this._photos.has(key)) {
+      this._photos.set(key, this._hass.fetchWithAuth(`/api/face_engine/${this._entryId}/visit/${v.photo}`)
+        .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null));
+    }
+    return this._photos.get(key);
+  }
+
+  _visitDialog(v, st) {
+    const t = this.t;
+    const person = v.person_id > 0 ? this._data.persons.find((x) => x.id === v.person_id) : null;
+    const known = person && !person.is_unknown;
+    const stranger = person && person.is_unknown;
+    const title = v.pending ? t.unidentifiedOne : v.name;
+    const cam = esc((st.cameras || {})[v.camera] || v.camera);
+    const hint = known ? t.visitHintKnown : stranger ? t.visitHintStranger(person.name) : t.visitHintPending;
+    const dlg = this._dialog(`
+      <h2>${esc(title)}${v.is_unknown && !v.pending ? ` <span class="muted">(${t.stranger})</span>` : ""}</h2>
+      ${v.photo ? `<div class="shot" role="img" aria-label="${t.visitShot}"></div>` : `<div class="muted">${t.visitNoPhoto}</div>`}
+      <div class="muted">${this._time(v.start)} · ${cam} · ${v.ongoing ? t.now : this._dur(v.end - v.start)}${v.night ? ` · ${t.night}` : ""}</div>
+      ${v.photo ? `<label>${known ? t.visitAddTo(esc(person.name)) : t.visitSaveName}</label>
+      <div class="line"><input type="text" class="name" value="${esc(known ? person.name : "")}" placeholder="${esc(stranger ? person.name : t.newName)}">
+        <button class="btn primary save">${t.save}</button></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">${hint}</div>` : ""}
+      <div class="footer">${person ? `<button class="btn open">${t.openPerson}</button>` : ""}<span style="flex:1"></span><button class="btn close">${t.close}</button></div>`);
+    if (v.photo) this._visitUrl(v).then((url) => { const el = dlg.querySelector(".shot"); if (el && url) el.style.backgroundImage = `url(${url})`; });
+    const name = dlg.querySelector(".name");
+    const save = async () => {
+      const value = name.value.trim();
+      if (!value) { name.focus(); return; }
+      const btn = dlg.querySelector(".save");
+      btn.disabled = true;
+      const res = await this._run(this._ws("save_visit_face", { photo: v.photo, name: value, person_id: v.person_id > 0 ? v.person_id : null }),
+        (r) => t.visitSaved(r.person.name));
+      btn.disabled = false;
+      if (res) { dlg.remove(); this._loadStats(); }
+    };
+    if (name) {
+      dlg.querySelector(".save").addEventListener("click", save);
+      name.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
+      name.focus();
+    }
+    const open = dlg.querySelector(".open");
+    if (open) open.addEventListener("click", () => { dlg.remove(); this._personDialog(person); });
+    dlg.querySelector(".close").addEventListener("click", () => dlg.remove());
   }
 
   _angleUrl(id) {
@@ -909,16 +971,24 @@ class FaceEnginePanel extends HTMLElement {
           <td class="num">${this._dur(p.avg_seconds)}</td></tr>`).join("")}
       </table></div></div>
       <div class="panelbox"><h3>${t.recentVisits}</h3><div class="scroll"><table class="data">
-        ${st.recent.map((v) => `<tr><td>${this._time(v.start)}</td><td>${v.pending ? `<span class="muted">${t.unidentifiedOne}</span>` : `${esc(v.name)}${v.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}`}</td>
+        ${st.recent.map((v, i) => `<tr class="click visit" data-i="${i}"><td>${this._time(v.start)}</td><td><span class="thumb${v.photo ? "" : " none"}" data-visit="${i}"></span>${v.pending ? `<span class="muted">${t.unidentifiedOne}</span>` : `${esc(v.name)}${v.is_unknown ? `<span class="tag">${t.stranger}</span>` : ""}`}</td>
           <td class="muted">${cam(v.camera)}</td><td class="num">${v.ongoing ? t.now : this._dur(v.end - v.start)}</td>
           <td class="muted">${v.night ? t.night : ""}</td></tr>`).join("")}
       </table></div></div>` : `<div class="muted">${t.noVisits}</div>`}
       <div class="muted" style="font-size:12px">${t.statsHint}</div>`;
     this._wireChart(body);
-    body.querySelectorAll("tr.click").forEach((tr) => tr.addEventListener("click", () => {
+    body.querySelectorAll("tr.click:not(.visit)").forEach((tr) => tr.addEventListener("click", () => {
       const p = this._data.persons.find((x) => x.id === Number(tr.dataset.id));
       if (p) this._personDialog(p);
     }));
+    body.querySelectorAll("tr.visit").forEach((tr) => tr.addEventListener("click", () => this._visitDialog(st.recent[Number(tr.dataset.i)], st)));
+    st.recent.forEach((v, i) => {
+      if (!v.photo) return;
+      this._visitUrl(v).then((url) => {
+        const el = body.querySelector(`.thumb[data-visit="${i}"]`);
+        if (el && url) el.style.backgroundImage = `url(${url})`;
+      });
+    });
     for (const p of st.persons) {
       const person = this._data.persons.find((x) => x.id === p.person_id);
       if (!person) continue;

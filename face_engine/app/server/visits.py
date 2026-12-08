@@ -8,15 +8,27 @@
 лиц подряд на одной камере (не одновременно, с разрывом до 20 с) — один визит. Не опознанное лицо,
 мелькнувшее сразу до или сразу после опознанного на той же камере (трекер потерял и снова нашёл
 того же человека), отдельным визитом не считается.
+
+У каждого визита есть фото — лучший кадр лица за визит, даже если лицо не годилось для сравнения
+(размыто, мелко, в повороте). Фото лежат в <storage>/visit_photos/<uid>.jpg, рядом <uid>_face.jpg —
+выровненное лицо 112×112, по нему лицо можно сохранить в базу. Фото хранятся PHOTO_KEEP_DAYS дней.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
+import threading
 import time
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+
+from face_engine.imgio import imread, imwrite
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +40,9 @@ PENDING_NAME = "Не опознан"
 ADJACENT_GAP = 10.0     # с: не опознанное лицо так близко по времени к опознанному — тот же человек
 PENDING_MERGE_GAP = 20.0  # с: два не опознанных лица подряд (не одновременно) с таким разрывом — один человек
 TRACK_KEEP = 300.0      # с: сколько помнить, какое лицо кем оказалось
+PHOTO_KEEP_DAYS = 30    # фото визитов старше — удаляются (сам визит остаётся в статистике)
+PHOTO_BETTER = 1.1      # заменять фото визита, только если кадр заметно лучше
+_UID = re.compile(r"[0-9a-f]{16}")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS visits (
@@ -50,7 +65,13 @@ class VisitLog:
         self.db = db
         with db._lock:
             db._conn.executescript(SCHEMA)
+            cols = {r[1] for r in db._conn.execute("PRAGMA table_info(visits)")}
+            if "photo" not in cols:
+                db._conn.execute("ALTER TABLE visits ADD COLUMN photo TEXT")
             db._conn.commit()
+        self.photo_dir = Path(db.dir) / "visit_photos"
+        self.photo_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()  # update — из цикла сервера, stats — из другого потока
         self._open: dict[tuple[str, int], dict] = {}  # (камера, человек) → идущий визит
         self._pending: dict[tuple[str, int], dict] = {}  # (камера, трек) → лицо «определяю…»
         self._resolved: dict[tuple[str, int], dict] = {}  # (камера, трек) → кем оказалось и когда было видно
@@ -60,6 +81,10 @@ class VisitLog:
         """Вызывается несколько раз в секунду: кто сейчас в кадре на каждой камере (presence) и все лица
         с треками, включая ещё не опознанные (tracks: person_id None — «определяю…»)."""
         now = now or time.time()
+        with self._lock:
+            self._update(presence, nights, now, tracks)
+
+    def _update(self, presence, nights, now, tracks) -> None:
         for sid, items in presence.items():
             for p in items:
                 key = (sid, int(p["person_id"]))
@@ -78,12 +103,16 @@ class VisitLog:
                     v = self._pending.setdefault(key, {"start": t["first_seen"], "night": night})
                     v["last"] = t["last_seen"]
                     v["night"] = v["night"] or night
+                    self._offer(v, t.get("photo"))
                     continue
                 r = self._resolved.setdefault(key, {"person_id": int(t["person_id"]), "first": t["first_seen"]})
                 r["last"] = t["last_seen"]
                 own = self._pending.pop(key, None)  # «определяю…» стало именем — это тот же визит
                 if own is not None:
                     self._extend(sid, int(t["person_id"]), own)
+                visit = self._open.get((sid, int(t["person_id"])))
+                if visit is not None:
+                    self._offer(visit, t.get("photo"))
         for key in [k for k, v in self._open.items() if now - v["last"] > VISIT_GAP]:
             self._close(key)
         for key in [k for k, v in self._pending.items() if now - v["last"] > VISIT_GAP]:
@@ -104,6 +133,53 @@ class VisitLog:
         visit["start"] = min(visit["start"], part["start"])
         visit["last"] = max(visit["last"], part["last"])
         visit["night"] = visit["night"] or part["night"]
+        self._merge_photo(visit, part)
+
+    # ---------- фото визита ----------
+
+    def photo_path(self, uid: str, face: bool = False) -> Path | None:
+        if not _UID.fullmatch(uid or ""):
+            return None
+        path = self.photo_dir / (f"{uid}_face.jpg" if face else f"{uid}.jpg")
+        return path if path.is_file() else None
+
+    def face_crop(self, uid: str) -> np.ndarray | None:
+        path = self.photo_path(uid, face=True)
+        return imread(path) if path else None
+
+    def _offer(self, visit: dict, photo: dict | None) -> None:
+        """Кадр лица трека этого визита: сохранить, если он первый или заметно лучше уже сохранённого."""
+        if not photo or visit.get("photo_seq") == photo["seq"]:
+            return
+        if visit.get("photo") and photo["q"] < visit["photo_q"] * PHOTO_BETTER:
+            return
+        uid = visit.get("photo") or uuid.uuid4().hex[:16]
+        try:
+            ok = imwrite(self.photo_dir / f"{uid}.jpg", photo["img"], 90) and \
+                imwrite(self.photo_dir / f"{uid}_face.jpg", photo["crop"], 95)
+        except OSError:
+            logger.exception("Не удалось сохранить фото визита")
+            ok = False
+        if ok:
+            visit.update(photo=uid, photo_q=photo["q"], photo_seq=photo["seq"], photo_usable=photo.get("usable", True))
+
+    def _merge_photo(self, dst: dict, src: dict) -> None:
+        """Два куска одного визита: оставить лучшее фото, второе удалить."""
+        if not src.get("photo") or src.get("photo") == dst.get("photo"):
+            return
+        if dst.get("photo") and dst["photo_q"] >= src["photo_q"]:
+            self._delete_photo(src["photo"])
+            return
+        if dst.get("photo"):
+            self._delete_photo(dst["photo"])
+        for k in ("photo", "photo_q", "photo_seq", "photo_usable"):
+            dst[k] = src.get(k)
+
+    def _delete_photo(self, uid: str | None) -> None:
+        if not uid:
+            return
+        for name in (f"{uid}.jpg", f"{uid}_face.jpg"):
+            (self.photo_dir / name).unlink(missing_ok=True)
 
     def _close_pending(self, key: tuple[str, int]) -> None:
         """Лицо так и не опознали. Если рядом по времени на той же камере было опознанное лицо и они не
@@ -119,6 +195,7 @@ class VisitLog:
                 other["start"] = min(other["start"], v["start"])
                 other["last"] = max(other["last"], v["last"])
                 other["night"] = other["night"] or v["night"]
+                self._merge_photo(other, v)
                 return
         for (sid, _tid), r in self._resolved.items():
             if sid != key[0]:
@@ -126,19 +203,26 @@ class VisitLog:
             overlap = v["start"] <= r["last"] and r["first"] <= v["last"]
             gap = max(r["first"] - v["last"], v["start"] - r["last"])
             if not overlap and gap <= ADJACENT_GAP:
+                visit = self._open.get((sid, r["person_id"]))
+                if visit is not None:
+                    self._merge_photo(visit, v)
+                else:
+                    self._delete_photo(v.get("photo"))
                 return
-        self._write(PENDING, PENDING_NAME, True, key[0], v["start"], v["last"], v["night"])
+        self._write(PENDING, PENDING_NAME, True, key[0], v["start"], v["last"], v["night"], v.get("photo"))
 
     def _close(self, key: tuple[str, int]) -> None:
         v = self._open.pop(key)
-        self._write(key[1], v["name"], v["is_unknown"], key[0], v["start"], v["last"], v["night"])
+        self._write(key[1], v["name"], v["is_unknown"], key[0], v["start"], v["last"], v["night"], v.get("photo"))
 
-    def _write(self, pid: int, name: str, is_unknown: bool, camera: str, start: float, end: float, night: bool) -> None:
+    def _write(self, pid: int, name: str, is_unknown: bool, camera: str, start: float, end: float, night: bool,
+               photo: str | None = None) -> None:
         try:
             with self.db._lock:
                 self.db._conn.execute(
-                    "INSERT INTO visits (person_id, name, is_unknown, camera, start, end, night) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (pid, name, int(is_unknown), camera, start, end, int(night)),
+                    "INSERT INTO visits (person_id, name, is_unknown, camera, start, end, night, photo) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (pid, name, int(is_unknown), camera, start, end, int(night), photo),
                 )
                 self.db._conn.commit()
         except sqlite3.Error:
@@ -146,31 +230,52 @@ class VisitLog:
 
     def flush(self) -> None:
         """Закрыть все идущие визиты (при остановке дополнения)."""
-        for key in list(self._open):
-            self._close(key)
-        for key in list(self._pending):
-            self._close_pending(key)
+        with self._lock:
+            for key in list(self._open):
+                self._close(key)
+            for key in list(self._pending):
+                self._close_pending(key)
 
     def purge(self) -> None:
+        """Удалить старые визиты, старые фото визитов и фото, оставшиеся без визита (например, после сбоя)."""
+        now = time.time()
         with self.db._lock:
-            self.db._conn.execute("DELETE FROM visits WHERE start < ?", (time.time() - VISIT_KEEP_DAYS * 86400,))
+            old = [r[0] for r in self.db._conn.execute(
+                "SELECT photo FROM visits WHERE photo IS NOT NULL AND start < ?", (now - PHOTO_KEEP_DAYS * 86400,))]
+            self.db._conn.execute("UPDATE visits SET photo = NULL WHERE start < ?", (now - PHOTO_KEEP_DAYS * 86400,))
+            self.db._conn.execute("DELETE FROM visits WHERE start < ?", (now - VISIT_KEEP_DAYS * 86400,))
             self.db._conn.commit()
+            kept = {r[0] for r in self.db._conn.execute("SELECT photo FROM visits WHERE photo IS NOT NULL")}
+        for uid in old:
+            self._delete_photo(uid)
+        with self._lock:
+            kept |= {v.get("photo") for v in (*self._open.values(), *self._pending.values())}
+        for f in self.photo_dir.glob("*.jpg"):
+            uid = f.stem.removesuffix("_face")
+            try:
+                if uid not in kept and now - f.stat().st_mtime > 86400:
+                    f.unlink()
+            except OSError:
+                pass
 
     # ---------- статистика ----------
 
     def _rows(self, since: float) -> list[dict]:
         with self.db._lock:
             rows = self.db._conn.execute(
-                "SELECT person_id, name, is_unknown, camera, start, end, night FROM visits WHERE end >= ? ORDER BY start",
+                "SELECT person_id, name, is_unknown, camera, start, end, night, photo FROM visits WHERE end >= ? ORDER BY start",
                 (since,),
             ).fetchall()
         visits = [dict(r) for r in rows]
-        for (sid, pid), v in self._open.items():  # идущие сейчас визиты тоже считаем
-            visits.append({"person_id": pid, "name": v["name"], "is_unknown": v["is_unknown"], "camera": sid,
-                           "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True})
-        for (sid, _tid), v in self._pending.items():
-            visits.append({"person_id": PENDING, "name": PENDING_NAME, "is_unknown": True, "camera": sid,
-                           "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True})
+        with self._lock:
+            for (sid, pid), v in self._open.items():  # идущие сейчас визиты тоже считаем
+                visits.append({"person_id": pid, "name": v["name"], "is_unknown": v["is_unknown"], "camera": sid,
+                               "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True,
+                               "photo": v.get("photo")})
+            for (sid, _tid), v in self._pending.items():
+                visits.append({"person_id": PENDING, "name": PENDING_NAME, "is_unknown": True, "camera": sid,
+                               "start": v["start"], "end": v["last"], "night": v["night"], "ongoing": True,
+                               "photo": v.get("photo")})
         # Имя — текущее из базы: unknown_3, которого потом назвали «Петя», в статистике тоже «Петя».
         for v in visits:
             person = self.db.get_by_id(v["person_id"]) if v["person_id"] > 0 else None
@@ -246,5 +351,6 @@ class VisitLog:
                        for d in day_keys],
             "persons": persons,
             "recent": [{k: v[k] for k in ("person_id", "name", "is_unknown", "camera", "start", "end", "night")}
-                       | {"ongoing": bool(v.get("ongoing")), "pending": v["person_id"] == PENDING} for v in recent],
+                       | {"ongoing": bool(v.get("ongoing")), "pending": v["person_id"] == PENDING,
+                          "photo": v.get("photo")} for v in recent],
         }

@@ -232,6 +232,27 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
             return web.json_response({"error": "days и person — числа"}, status=400)
         return web.json_response(await asyncio.to_thread(service.visits.stats, days, person))
 
+    async def visit_photo(request):
+        path = service.visit_photo(request.match_info["uid"])
+        if path is None:
+            return web.json_response({"error": "нет фото"}, status=404)
+        return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "no-store"})
+
+    async def save_visit_face(request):
+        try:
+            body = await request.json()
+            pid = int(body["person_id"]) if body.get("person_id") is not None else None
+        except (ValueError, TypeError):
+            return web.json_response({"error": "ожидается {\"name\": …, \"person_id\": число}"}, status=400)
+        try:
+            result = await asyncio.to_thread(service.save_visit_face, request.match_info["uid"],
+                                             str(body.get("name", "")), pid)
+        except KeyError as e:
+            return web.json_response({"error": e.args[0]}, status=404)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response(result)
+
     async def merge_unknowns(_request):
         merged = await asyncio.to_thread(service.merge_duplicate_unknowns)
         return web.json_response({"merged": merged})
@@ -369,6 +390,8 @@ def create_app(service: FaceService, token: str, presence_timeout: float) -> web
     app.router.add_post("/api/persons/delete_unknowns", delete_unknowns)
     app.router.add_post("/api/persons/merge_unknowns", merge_unknowns)
     app.router.add_get("/api/stats", stats)
+    app.router.add_get(r"/api/visits/photo/{uid:[0-9a-f]{16}}.jpg", visit_photo)
+    app.router.add_post(r"/api/visits/photo/{uid:[0-9a-f]{16}}/save", save_visit_face)
     app.router.add_get("/api/persons/sheet.jpg", persons_sheet)
     app.router.add_get(r"/api/persons/{pid:\d+}/photo.jpg", person_photo)
     app.router.add_post(r"/api/persons/{pid:\d+}/rename", rename_person)

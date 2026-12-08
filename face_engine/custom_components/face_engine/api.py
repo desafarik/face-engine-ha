@@ -108,6 +108,13 @@ class FaceBridgeApi:
         query = f"?days={days}" + (f"&person={person_id}" if person_id is not None else "")
         return await self._request("GET", f"/api/stats{query}", timeout=30)
 
+    async def visit_photo(self, uid: str) -> bytes:
+        return await self._request("GET", f"/api/visits/photo/{uid}.jpg")
+
+    async def save_visit_face(self, uid: str, name: str, person_id: int | None) -> dict:
+        return await self._request("POST", f"/api/visits/photo/{uid}/save",
+                                   json={"name": name, "person_id": person_id}, timeout=30)
+
     async def merge_unknowns(self) -> list[dict]:
         return (await self._request("POST", "/api/persons/merge_unknowns", timeout=60))["merged"]
 

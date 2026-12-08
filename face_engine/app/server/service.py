@@ -27,7 +27,7 @@ from face_engine.camera import Camera
 from face_engine.config import mask_source, parse_source
 from face_engine.database import FaceDatabase
 from face_engine.draw import _font, annotate, placeholder
-from face_engine.imgio import imread
+from face_engine.imgio import expand_crop, imread
 from face_engine.events import EventBus, console_handler, jsonl_handler
 from face_engine.pipeline import CameraPipeline
 
@@ -50,6 +50,8 @@ def person_order(p: dict) -> tuple:
     return bool(p["is_unknown"]), natural_key(p["name"])
 
 
+VISIT_PHOTO_SIDE = 360  # фото лица для истории визитов — не больше 360 px по стороне
+VISIT_PHOTO_BETTER = 1.1  # заменять фото визита, только если новый кадр лица заметно лучше
 PENDING_MIN_HITS = 2  # лицо «определяю…» попадает в статистику, если видно хотя бы на 2 кадрах анализа
 UNNAMED = -1  # незнакомец, когда запоминание незнакомцев (unknowns.enabled) выключено
 STREAM_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -228,6 +230,8 @@ class StreamPipeline(CameraPipeline):
         self._frame_ts = 0.0  # когда пришёл последний кадр от камеры
         self._present: dict[int, dict] = {}
         self._tracks_log: dict[int, dict] = {}  # трек → кто это (None — ещё «определяю…»), для статистики
+        self._track_photos: dict[int, dict] = {}  # трек → лучший кадр его лица (для истории визитов)
+        self._photo_seq = 0
         self._present_lock = threading.Lock()
         self._frame: np.ndarray | None = None
         self._items: list[dict] = []
@@ -407,6 +411,7 @@ class StreamPipeline(CameraPipeline):
             if face.embedding is not None:
                 self.recognizer.observe(track, face, frame, ts)
             items.append(self._label(face, track))
+            self._keep_photo(track, face, frame)
             ident = track.identity
             if ident is not None and ident.state in ("known", "unknown"):
                 seen[ident.person_id if ident.person_id is not None else UNNAMED] = ident
@@ -430,7 +435,8 @@ class StreamPipeline(CameraPipeline):
                 pid = (ident.person_id if ident.person_id is not None else UNNAMED) if resolved else None
                 # Время кадра (при разборе записи оно отстаёт от текущего), «seen» — когда записано.
                 self._tracks_log[track.id] = {"track": track.id, "first_seen": track.born or ts,
-                                              "last_seen": ts, "person_id": pid, "seen": now}
+                                              "last_seen": ts, "person_id": pid, "seen": now,
+                                              "photo": self._track_photos.get(track.id)}
         self.analyze_ms = (time.time() - started) * 1000
         self._update_burst(tracks, ts)
         with self._frame_cond:
@@ -438,6 +444,28 @@ class StreamPipeline(CameraPipeline):
             self.seq += 1
             self._frame_cond.notify_all()
         return self.view
+
+    def _keep_photo(self, track, face, frame: np.ndarray) -> None:
+        """Запомнить лучший кадр лица трека — даже если лицо не годится для сравнения (размыто, мелко,
+        в повороте): в истории визитов будет видно, кто это был, и его можно сохранить в базу."""
+        if face.crop is None:
+            return
+        best = self._track_photos.get(track.id)
+        if best is not None and face.quality < best["q"] * VISIT_PHOTO_BETTER:
+            return
+        img = expand_crop(frame, face.bbox)
+        if img.size == 0:
+            return
+        side = max(img.shape[:2])
+        if side > VISIT_PHOTO_SIDE:
+            k = VISIT_PHOTO_SIDE / side
+            img = cv2.resize(img, (max(1, int(img.shape[1] * k)), max(1, int(img.shape[0] * k))),
+                             interpolation=cv2.INTER_AREA)
+        self._photo_seq += 1
+        with self._present_lock:
+            self._track_photos[track.id] = {"q": float(face.quality), "img": img, "crop": face.crop.copy(),
+                                            "usable": bool(face.usable), "reason": face.reason,
+                                            "seq": self._photo_seq}
 
     def _label(self, face, track) -> dict:
         """Как у движка, но у лица «определяю…» под рамкой — почему: на кого похоже и сколько совпадений."""
@@ -515,6 +543,9 @@ class StreamPipeline(CameraPipeline):
         with self._present_lock:
             for tid in [tid for tid, t in self._tracks_log.items() if t["seen"] < cutoff]:
                 del self._tracks_log[tid]
+            alive = {t.id for t in self.tracker.tracks} | set(self._tracks_log)
+            for tid in [tid for tid in self._track_photos if tid not in alive]:
+                del self._track_photos[tid]
             return [{k: v for k, v in t.items() if k != "seen"} for t in self._tracks_log.values()]
 
     def wait_frame(self, after_seq: int, timeout: float) -> int:
@@ -814,7 +845,11 @@ class FaceService:
             skipped.append(f"одинаковых снимков: {duplicates} (поворачивайте голову, чтобы ракурсы были разными)")
         if not samples:
             raise ValueError("Ни на одном снимке нет подходящего лица (" + "; ".join(skipped) + ")")
+        return self._store_samples(name, samples, skipped)
 
+    def _store_samples(self, name: str, samples: list, skipped: list[str], source: str = "enroll") -> dict:
+        """Сохранить лица (эмбеддинг, качество, выровненное лицо) под именем name. Если это незнакомец
+        unknown_N — он переименовывается; если лицо уже есть у другого знакомого — ошибка."""
         mean = np.mean([s[0] for s in samples], axis=0)
         mean /= np.linalg.norm(mean)
         existing = self.db.get(name)
@@ -831,11 +866,39 @@ class FaceService:
         if person is None:
             person = self.db.add_person(name)
         for emb, quality, crop in samples:
-            self.db.add_embedding(person.id, emb, quality, "enroll", crop)
+            self.db.add_embedding(person.id, emb, quality, source, crop)
         logger.info("Добавлено фото «%s»: %d, пропущено %d%s", name, len(samples), len(skipped),
                     f" (объединён с {merged_from})" if merged_from else "")
         return {"person": self._person_dict(self.db.get_by_id(person.id)), "added": len(samples),
                 "skipped": skipped, "merged_from": merged_from}
+
+    def visit_photo(self, uid: str) -> Path | None:
+        return self.visits.photo_path(uid)
+
+    def save_visit_face(self, uid: str, name: str, person_id: int | None = None) -> dict:
+        """Сохранить лицо с фото визита в базу под именем name. Лицо берётся как есть, даже если оно
+        не прошло фильтр качества: человек сам смотрит на фото и решает. person_id — кто был в визите:
+        если это незнакомец unknown_N, он переименовывается (вместе со всеми его ракурсами)."""
+        name = name.strip()
+        if not name:
+            raise ValueError("Имя не может быть пустым")
+        crop = self.visits.face_crop(uid)
+        if crop is None:
+            raise KeyError("Фото этого визита уже удалено")
+        if crop.shape[:2] != (self.analyzer.embedder.size, self.analyzer.embedder.size):
+            crop = cv2.resize(crop, (self.analyzer.embedder.size, self.analyzer.embedder.size))
+        emb = self.analyzer.embedder.embed([crop])[0]
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        quality = min(1.0, float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 100.0) * 0.5 + 0.25
+        stranger = self.db.get_by_id(person_id) if person_id and person_id > 0 else None
+        if stranger is not None and stranger.is_unknown:
+            renamed = self.rename(stranger.id, name)
+            person = self.db.get_by_id(renamed["id"])
+            self.db.add_embedding(person.id, emb, quality, "enroll", crop)
+            logger.info("Фото визита: %s → «%s»", stranger.name, name)
+            return {"person": self._person_dict(self.db.get_by_id(person.id)), "added": 1, "skipped": [],
+                    "merged_from": stranger.name}
+        return self._store_samples(name, [(emb, quality, crop)], [])
 
     def rename(self, person_id: int, new_name: str) -> dict:
         """Переименовать. Если имя уже занято — объединить с тем человеком."""

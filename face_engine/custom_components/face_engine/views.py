@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import timedelta
 
@@ -57,6 +58,21 @@ class AnglePhotoView(HomeAssistantView):
             raise web.HTTPNotFound from None
 
 
+class VisitPhotoView(HomeAssistantView):
+    url = "/api/face_engine/{entry_id}/visit/{uid}"
+    name = "api:face_engine:visit"
+    requires_auth = True
+
+    async def get(self, request: web.Request, entry_id: str, uid: str) -> web.Response:
+        hub = _hub(request.app["hass"], entry_id)
+        if not re.fullmatch(r"[0-9a-f]{16}", uid):
+            raise web.HTTPNotFound
+        try:
+            return _jpeg(await hub.api.visit_photo(uid))
+        except BridgeError:
+            raise web.HTTPNotFound from None
+
+
 class PersonsSheetView(HomeAssistantView):
     url = "/api/face_engine/{entry_id}/people"
     name = "api:face_engine:people"
@@ -86,6 +102,7 @@ class ZonePreviewView(HomeAssistantView):
 def register_views(hass: HomeAssistant) -> None:
     hass.http.register_view(PersonPhotoView)
     hass.http.register_view(AnglePhotoView)
+    hass.http.register_view(VisitPhotoView)
     hass.http.register_view(PersonsSheetView)
     hass.http.register_view(ZonePreviewView)
 

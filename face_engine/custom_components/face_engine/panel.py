@@ -46,7 +46,7 @@ async def async_register_panel(hass: HomeAssistant, version: str) -> None:
     )
     for command in (ws_state, ws_subscribe, ws_rename, ws_merge, ws_delete, ws_delete_unknowns,
                     ws_merge_duplicates, ws_settings, ws_set_zone, ws_add_photos, ws_add_from_camera, ws_stats,
-                    ws_angles, ws_delete_angle, ws_delete_main_photo):
+                    ws_angles, ws_delete_angle, ws_delete_main_photo, ws_save_visit_face):
         websocket_api.async_register_command(hass, command)
 
 
@@ -234,6 +234,15 @@ async def ws_delete_angle(hass, hub, msg):
 @_command("delete_main_photo", {vol.Required("person_id"): int})
 async def ws_delete_main_photo(hass, hub, msg):
     result = await hub.api.delete_main_photo(msg["person_id"])
+    await _refresh_persons(hass, hub)
+    return result
+
+
+@_command("save_visit_face", {vol.Required("photo"): vol.Match(r"^[0-9a-f]{16}$"), vol.Required("name"): str,
+                              vol.Optional("person_id"): vol.Any(None, int)})
+async def ws_save_visit_face(hass, hub, msg):
+    """Сохранить лицо с фото визита в базу под именем (фото — /api/face_engine/<запись>/visit/<photo>)."""
+    result = await hub.api.save_visit_face(msg["photo"], msg["name"], msg.get("person_id"))
     await _refresh_persons(hass, hub)
     return result
 
